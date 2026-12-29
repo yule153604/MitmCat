@@ -384,16 +384,17 @@ struct HARExportContext {
     }
 
     /// Resolves captures after applying scope + export options deterministically.
+    /// Non-HTTP tunnel/TLS records are always omitted from standard HAR 1.2 entries.
     func resolvedCaptures(for options: HARExportOptions) -> [Capture] {
         var criteria = CaptureFilterCriteria()
         if options.scope == .currentFilter {
             criteria.quickFilter = baseFilterCriteria.quickFilter
             criteria.searchText = baseFilterCriteria.searchText
         }
-        criteria.excludedCategories = options.excludedCategories
+        criteria.excludedCategories = options.excludedCategories.union([.tunnel])
         criteria.excludedKeywords = options.excludedHostKeywords
         criteria.onlySuccessful = options.onlySuccessful
-        return criteria.filter(allCaptures)
+        return criteria.filter(allCaptures).filter { !$0.isTunnelOrNonHTTP }
     }
 
     /// Pool used to display per-category counts in the export sheet.

@@ -180,13 +180,9 @@ final class CaptureStore: ObservableObject {
         guard generation == sessionGeneration, !Task.isCancelled else { return [] }
         let loaded = await HistoryPersistence.loadCaptures(for: sessionID)
         guard generation == sessionGeneration, !Task.isCancelled,
-              let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return [] }
-        if sessions[index].isCapturesLoaded { return sessions[index].captures }
+              let current = sessions.first(where: { $0.id == sessionID }) else { return [] }
+        if current.isCapturesLoaded { return current.captures }
         guard !loaded.isEmpty || session.requestCount == 0 else { return [] }
-        var updated = sessions[index]
-        updated.captures = loaded
-        updated.isCapturesLoaded = true
-        sessions[index] = updated
         return loaded
     }
 
@@ -626,7 +622,7 @@ final class CaptureStore: ObservableObject {
     private func startTimer() {
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 await self?.refreshCaptures()
             }
         }

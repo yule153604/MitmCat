@@ -127,18 +127,22 @@ final class CaptureDetailViewController: UIViewController {
             self.toast.copy(self.capture.detailText, label: "已复制完整报告")
         }
 
-        let exportHARAction = UIAction(
-            title: "导出为 HAR",
-            image: UIImage(systemName: "square.and.arrow.up")
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.exportSingleCaptureAsHAR(barButtonItem: self.moreBarItem)
+        var exportActions: [UIAction] = [reportAction]
+        if !capture.isTunnelOrNonHTTP {
+            let exportHARAction = UIAction(
+                title: "导出为 HAR",
+                image: UIImage(systemName: "square.and.arrow.up")
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.exportSingleCaptureAsHAR(barButtonItem: self.moreBarItem)
+            }
+            exportActions.append(exportHARAction)
         }
 
         return UIMenu(children: [
             UIMenu(options: .displayInline, children: [favAction]),
             UIMenu(options: .displayInline, children: copyActions),
-            UIMenu(options: .displayInline, children: [reportAction, exportHARAction]),
+            UIMenu(options: .displayInline, children: exportActions),
         ])
     }
 
@@ -189,7 +193,8 @@ final class CaptureDetailViewController: UIViewController {
 
                 let fileURL = result.fileURL
                 let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
-                activity.completionWithItemsHandler = { _, _, _, _ in
+                activity.completionWithItemsHandler = { type, completed, _, error in
+                    guard completed || type == nil || error != nil else { return }
                     HARExporter.cleanupTemporaryFile(fileURL)
                 }
                 if let popover = activity.popoverPresentationController {
@@ -443,10 +448,12 @@ final class CaptureDetailViewController: UIViewController {
             guard let self else { return }
             self.toast.copy(self.capture.detailText, label: "已复制完整报告")
         })
-        actionsStack.addArrangedSubview(makeInsetDivider())
-        actionsStack.addArrangedSubview(makeActionRow(title: "导出为 HAR") { [weak self] button in
-            self?.exportSingleCaptureAsHAR(sourceView: button)
-        })
+        if !capture.isTunnelOrNonHTTP {
+            actionsStack.addArrangedSubview(makeInsetDivider())
+            actionsStack.addArrangedSubview(makeActionRow(title: "导出为 HAR") { [weak self] button in
+                self?.exportSingleCaptureAsHAR(sourceView: button)
+            })
+        }
         overviewContainer.addArrangedSubview(makeTitledCard(title: "操作", content: actionsStack))
     }
 

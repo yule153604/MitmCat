@@ -135,25 +135,27 @@ final class HARExportViewController: UIViewController {
         }
         sections.append(FormSection(header: "快捷过滤", footer: nil, cells: [presetsCell]))
 
-        let categories = CaptureResourceCategory.excludableOrder.map { category -> HARSwitchCell in
-            let cell = HARSwitchCell(style: .default, reuseIdentifier: nil)
-            cell.configure(title: category.title, symbolName: category.symbolName)
-            cell.onToggle = { [weak self] isExcluded in
-                guard let self else { return }
-                var excluded = self.options.excludedCategories
-                if isExcluded {
-                    excluded.insert(category)
-                } else {
-                    excluded.remove(category)
+        let categories = CaptureResourceCategory.excludableOrder
+            .filter { $0 != .tunnel }
+            .map { category -> HARSwitchCell in
+                let cell = HARSwitchCell(style: .default, reuseIdentifier: nil)
+                cell.configure(title: category.title, symbolName: category.symbolName)
+                cell.onToggle = { [weak self] isExcluded in
+                    guard let self else { return }
+                    var excluded = self.options.excludedCategories
+                    if isExcluded {
+                        excluded.insert(category)
+                    } else {
+                        excluded.remove(category)
+                    }
+                    self.updateOptions { $0.excludedCategories = excluded }
                 }
-                self.updateOptions { $0.excludedCategories = excluded }
+                categoryCells[category] = cell
+                return cell
             }
-            categoryCells[category] = cell
-            return cell
-        }
         sections.append(FormSection(
             header: "排除资源类型",
-            footer: "打开开关后，该类型的请求不会被导出。",
+            footer: "打开开关后，该类型的请求不会被导出。非 HTTP 隧道/TLS 记录不纳入标准 HAR。",
             cells: categories
         ))
 
@@ -182,7 +184,7 @@ final class HARExportViewController: UIViewController {
         let redact = HARSwitchCell(style: .default, reuseIdentifier: nil)
         redact.configure(
             title: "脱敏敏感信息（Cookie / Token）",
-            subtitle: "遮盖认证头、Cookie 及 URL、表单中的敏感参数。JSON 等其他正文不会脱敏，分享前请自行确认。"
+            subtitle: "遮盖认证头、Cookie、URL 及表单中的敏感参数（multipart 表单将省略正文）。JSON 等其他正文不会脱敏，分享前请自行确认。"
         )
         redact.setOn(options.redactSensitiveData, animated: false)
         redact.onToggle = { [weak self] isOn in
@@ -213,7 +215,8 @@ final class HARExportViewController: UIViewController {
     }
 
     private func applyPreset(_ preset: ResourceExclusionPreset) {
-        options.excludedCategories = preset.excludedCategories
+        // 非 HTTP 隧道记录始终不纳入标准 HAR 导出
+        options.excludedCategories = preset.excludedCategories.union([.tunnel])
         if preset == ResourceExclusionPreset.none {
             // 「重置」清除本页全部过滤条件，而不只是资源类型
             options.excludedHostKeywords = []
@@ -224,7 +227,10 @@ final class HARExportViewController: UIViewController {
     }
 
     private var selectedPreset: ResourceExclusionPreset? {
-        let match = ResourceExclusionPreset.allCases.first { $0.excludedCategories == options.excludedCategories }
+        let effective = options.excludedCategories.subtracting([.tunnel])
+        let match = ResourceExclusionPreset.allCases.first {
+            $0.excludedCategories.subtracting([.tunnel]) == effective
+        }
         if match == ResourceExclusionPreset.none, !options.excludedHostKeywords.isEmpty || options.onlySuccessful {
             return nil
         }

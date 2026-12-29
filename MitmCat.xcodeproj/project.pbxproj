@@ -18,6 +18,10 @@
 		8F9597A3C3EDE39D6F5DB228 /* CaptureTableViewCell.swift in Sources */ = {isa = PBXBuildFile; fileRef = AEAD055F9BF3AD1281FC6AFB /* CaptureTableViewCell.swift */; };
 		9BE29EC83D4AD7227BECB409 /* MainViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DDFC168B57B7F4644EAA79C /* MainViewController.swift */; };
 		9E32DA0243971958B0D567B1 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42D9AA8C34278A306A1C9947 /* Theme.swift */; };
+		A1B2C3D4E5F6012345678901 /* CaptureBodyDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6012345678902 /* CaptureBodyDecoder.swift */; };
+		A1B2C3D4E5F6012345678903 /* CaptureFilter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6012345678904 /* CaptureFilter.swift */; };
+		A1B2C3D4E5F6012345678905 /* HARExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6012345678906 /* HARExporter.swift */; };
+		A1B2C3D4E5F6012345678907 /* HARExportViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6012345678908 /* HARExportViewController.swift */; };
 		B20C5DBFEC20B1100AB7422D /* TunnelManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FDE0B6B91E772249A78A374 /* TunnelManager.swift */; };
 		D2444649162175EACE44C636 /* HistoryViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 291011180891E624DDB4F91F /* HistoryViewController.swift */; };
 		D533E40CDE41FD23F6265A5F /* CaptureDetailViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AE4DEFD32AF3D5AEC5552C3 /* CaptureDetailViewController.swift */; };
@@ -67,6 +71,10 @@
 		8AE4DEFD32AF3D5AEC5552C3 /* CaptureDetailViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureDetailViewController.swift; sourceTree = "<group>"; };
 		928DCE2ACE468E2E30AA823B /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelProvider.swift; sourceTree = "<group>"; };
 		9F33D8934C5B8B42E6FD308E /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		A1B2C3D4E5F6012345678902 /* CaptureBodyDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureBodyDecoder.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6012345678904 /* CaptureFilter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureFilter.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6012345678906 /* HARExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HARExporter.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6012345678908 /* HARExportViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HARExportViewController.swift; sourceTree = "<group>"; };
 		AEAD055F9BF3AD1281FC6AFB /* CaptureTableViewCell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureTableViewCell.swift; sourceTree = "<group>"; };
 		BB696CD60E8EB397D53C4C01 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		C2F23EBE0D0BAC4608741479 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -121,11 +129,15 @@
 				C4027E4D50FC3E895ADF162E /* AppDelegate.swift */,
 				C2F23EBE0D0BAC4608741479 /* Assets.xcassets */,
 				24D2752D73438B9344A1D08A /* Capture.swift */,
+				A1B2C3D4E5F6012345678902 /* CaptureBodyDecoder.swift */,
 				8AE4DEFD32AF3D5AEC5552C3 /* CaptureDetailViewController.swift */,
+				A1B2C3D4E5F6012345678904 /* CaptureFilter.swift */,
 				1B2B137766DA2D2AA0B19EFB /* CaptureHistory.swift */,
 				C739A201C6C1D723A8EB7AA9 /* CaptureStore.swift */,
 				AEAD055F9BF3AD1281FC6AFB /* CaptureTableViewCell.swift */,
 				FDBC571B5107CB9B32D1D791 /* FilterChipsCell.swift */,
+				A1B2C3D4E5F6012345678906 /* HARExporter.swift */,
+				A1B2C3D4E5F6012345678908 /* HARExportViewController.swift */,
 				291011180891E624DDB4F91F /* HistoryViewController.swift */,
 				BB696CD60E8EB397D53C4C01 /* Info.plist */,
 				3DDFC168B57B7F4644EAA79C /* MainViewController.swift */,
@@ -286,11 +298,15 @@
 			files = (
 				27AD007B41D4E8D67BE6A16F /* AppDelegate.swift in Sources */,
 				61DB6252C3ADFB9AC522849F /* Capture.swift in Sources */,
+				A1B2C3D4E5F6012345678901 /* CaptureBodyDecoder.swift in Sources */,
 				D533E40CDE41FD23F6265A5F /* CaptureDetailViewController.swift in Sources */,
+				A1B2C3D4E5F6012345678903 /* CaptureFilter.swift in Sources */,
 				66ED2F7F6176DC661D9A2585 /* CaptureHistory.swift in Sources */,
 				6B7B651300E8316308D32226 /* CaptureStore.swift in Sources */,
 				8F9597A3C3EDE39D6F5DB228 /* CaptureTableViewCell.swift in Sources */,
 				4FDB7F05F8E03E4B6F8C9150 /* FilterChipsCell.swift in Sources */,
+				A1B2C3D4E5F6012345678905 /* HARExporter.swift in Sources */,
+				A1B2C3D4E5F6012345678907 /* HARExportViewController.swift in Sources */,
 				D2444649162175EACE44C636 /* HistoryViewController.swift in Sources */,
 				9BE29EC83D4AD7227BECB409 /* MainViewController.swift in Sources */,
 				E77167B5504E599F2177463C /* ProxyLogViewController.swift in Sources */,

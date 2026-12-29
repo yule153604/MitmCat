@@ -84,12 +84,13 @@ enum HARExporter {
         options: HARExportOptions,
         fileStem: String? = nil
     ) throws -> HARExportResult {
-        guard !captures.isEmpty else {
+        let httpCaptures = captures.filter { !$0.isTunnelOrNonHTTP }
+        guard !httpCaptures.isEmpty else {
             throw HARExportError.noEntriesToExport
         }
 
         // Parse each date once; entries with an unparsable date go last.
-        let ordered = captures
+        let ordered = httpCaptures
             .map { (date: $0.startedDate ?? Date.distantFuture, capture: $0) }
             .sorted { lhs, rhs in
                 lhs.date == rhs.date ? lhs.capture.id < rhs.capture.id : lhs.date < rhs.date
@@ -267,6 +268,7 @@ enum HARExporter {
         }
 
         let error = errorMessage(for: capture, redact: options.redactSensitiveData)
+        let (request, postDataNote) = makeRequest(for: capture, options: options)
         var notes: [String] = []
         if let error {
             notes.append("错误：\(error)")
@@ -277,11 +279,14 @@ enum HARExporter {
         if let tag = states.response.localizedTag {
             notes.append("响应体\(tag)")
         }
+        if let postDataNote {
+            notes.append(postDataNote)
+        }
 
         return HAREntry(
             startedDateTime: capture.startedISO8601String,
             time: wait + receive,
-            request: makeRequest(for: capture, options: options),
+            request: request,
             response: makeResponse(for: capture, error: error, options: options),
             cache: [:],
             timings: HARTimings(wait: wait, receive: receive),
@@ -307,7 +312,7 @@ enum HARExporter {
 
     // MARK: - Request
 
-    private static func makeRequest(for capture: Capture, options: HARExportOptions) -> HARRequest {
+    private static func makeRequest(for capture: Capture, options: HARExportOptions) -> (HARRequest, String?) {
         let redact = options.redactSensitiveData
         let url = redact ? HARRedactor.url(capture.fullURL) : capture.fullURL
 
@@ -316,7 +321,8 @@ enum HARExporter {
             headers.insert(HARNameValue(name: "Host", value: capture.host), at: 0)
         }
 
-        return HARRequest(
+        let (postData, postDataNote) = makePostData(for: capture, options: options)
+        let request = HARRequest(
             method: capture.method,
             url: url,
             httpVersion: capture.resolvedHTTPVersion,
@@ -324,14 +330,18 @@ enum HARExporter {
             headers: headers,
             // Derived from the already-redacted URL so the two can never disagree.
             queryString: queryItems(inURL: url),
-            postData: makePostData(for: capture, options: options),
+            postData: postData,
             headersSize: -1,
             bodySize: capture.reqSize
         )
+        return (request, postDataNote)
     }
 
-    private static func makePostData(for capture: Capture, options: HARExportOptions) -> HARPostData? {
-        guard options.includeBodies else { return nil }
+    private static func makePostData(for capture: Capture, options: HARExportOptions) -> (HARPostData?, String?) {
+        guard options.includeBodies else { return (nil, nil) }
+        guard capture.parsedReqBodyState != .decompressFailed else {
+            return (nil, "请求体解压失败，未写入 postData")
+        }
         let body = BodyContent(
             preview: capture.reqPreview,
             base64: capture.reqBodyBase64,
@@ -344,23 +354,24 @@ enum HARExporter {
         } else {
             mimeType = "application/octet-stream"
         }
+        let lowerMIME = mimeType.lowercased()
 
         switch body {
         case .none:
-            return nil
+            return (nil, nil)
         case .text(let raw):
-            guard mimeType.lowercased().contains("application/x-www-form-urlencoded") else {
-                return HARPostData(mimeType: mimeType, params: nil, text: raw, comment: nil)
+            if lowerMIME.contains("application/x-www-form-urlencoded") {
+                let text = options.redactSensitiveData ? HARRedactor.formBody(raw) : raw
+                // HAR 1.2: params and text are mutually exclusive; emit params for form-urlencoded.
+                return (HARPostData(mimeType: mimeType, params: parseParameters(text), text: nil, comment: nil), nil)
             }
-            let text = options.redactSensitiveData ? HARRedactor.formBody(raw) : raw
-            return HARPostData(mimeType: mimeType, params: parseParameters(text), text: text, comment: nil)
+            if options.redactSensitiveData && lowerMIME.contains("multipart/form-data") {
+                return (nil, "已开启脱敏，multipart/form-data 请求体未写入")
+            }
+            return (HARPostData(mimeType: mimeType, params: nil, text: raw, comment: nil), nil)
         case .base64:
-            return HARPostData(
-                mimeType: mimeType,
-                params: nil,
-                text: nil,
-                comment: "二进制请求体，共 \(capture.reqSize) 字节；HAR 1.2 的 postData 不支持 base64 编码，未写入正文"
-            )
+            // HAR 1.2 postData does not support base64 encoding; omit postData and record note on entry.
+            return (nil, "二进制请求体（共 \(capture.reqSize) 字节），HAR 1.2 postData 不支持 base64，未写入正文")
         }
     }
 
@@ -401,6 +412,10 @@ enum HARExporter {
             encoding: nil
         )
         guard options.includeBodies else { return content }
+        guard capture.parsedRespBodyState != .decompressFailed else {
+            // Do not emit raw compressed bytes as decoded content when decompression failed.
+            return content
+        }
 
         let body = BodyContent(
             preview: capture.respPreview,
@@ -621,7 +636,8 @@ private enum HARRedactor {
 
     private static let sensitiveParameters: Set<String> = [
         "token", "access_token", "refresh_token", "id_token", "api_key", "apikey", "key",
-        "secret", "password", "passwd", "pwd", "session", "sessionid", "sid", "auth", "sig", "signature",
+        "secret", "client_secret", "password", "passwd", "pwd", "session", "sessionid", "sid",
+        "auth", "sig", "signature",
     ]
 
     private static let unreserved = CharacterSet(
@@ -637,16 +653,17 @@ private enum HARRedactor {
     }
 
     static func url(_ value: String) -> String {
-        redact(value, startsWithParameter: false, stopsAtTextDelimiters: false, depth: 0)
+        redact(value, startsWithParameter: false, stopsAtTextDelimiters: false, treatHashAsDelimiter: true, depth: 0)
     }
 
     static func formBody(_ value: String) -> String {
-        redact(value, startsWithParameter: true, stopsAtTextDelimiters: false, depth: 0)
+        // In application/x-www-form-urlencoded, only '&' separates pairs; '#' is part of a value.
+        redact(value, startsWithParameter: true, stopsAtTextDelimiters: false, treatHashAsDelimiter: false, depth: 0)
     }
 
     /// Redacts URL parameters embedded in prose such as error messages or `Link` headers.
     static func freeText(_ value: String) -> String {
-        redact(value, startsWithParameter: false, stopsAtTextDelimiters: true, depth: 0)
+        redact(value, startsWithParameter: false, stopsAtTextDelimiters: true, treatHashAsDelimiter: true, depth: 0)
     }
 
     /// Single pass over the UTF-8 bytes: finds `name=value` after `?`, `&`, `#` or `;` and replaces
@@ -655,6 +672,7 @@ private enum HARRedactor {
         _ text: String,
         startsWithParameter: Bool,
         stopsAtTextDelimiters: Bool,
+        treatHashAsDelimiter: Bool,
         depth: Int
     ) -> String {
         let bytes = Array(text.utf8)
@@ -669,7 +687,7 @@ private enum HARRedactor {
         while index < bytes.count {
             guard atParameter else {
                 output.append(bytes[index])
-                atParameter = isParameterStart(bytes[index])
+                atParameter = isParameterStart(bytes[index], treatHashAsDelimiter: treatHashAsDelimiter)
                 index += 1
                 continue
             }
@@ -678,7 +696,7 @@ private enum HARRedactor {
             var nameEnd = index
             while nameEnd < bytes.count,
                   bytes[nameEnd] != equals,
-                  !isParameterStart(bytes[nameEnd]),
+                  !isParameterStart(bytes[nameEnd], treatHashAsDelimiter: treatHashAsDelimiter),
                   !(stopsAtTextDelimiters && isTextDelimiter(bytes[nameEnd]))
             {
                 nameEnd += 1
@@ -698,9 +716,8 @@ private enum HARRedactor {
                   !(stopsAtTextDelimiters && isTextDelimiter(bytes[valueEnd]))
             {
                 let byte = bytes[valueEnd]
-                // A sensitive value may contain raw '?' or ';', so it only ends at '&' or '#'.
-                if byte == UInt8(ascii: "&") || byte == UInt8(ascii: "#") { break }
-                if !isSensitive && isParameterStart(byte) { break }
+                if byte == UInt8(ascii: "&") || (treatHashAsDelimiter && byte == UInt8(ascii: "#")) { break }
+                if !isSensitive && isParameterStart(byte, treatHashAsDelimiter: treatHashAsDelimiter) { break }
                 valueEnd += 1
             }
 
@@ -721,6 +738,7 @@ private enum HARRedactor {
                     decoded,
                     startsWithParameter: false,
                     stopsAtTextDelimiters: false,
+                    treatHashAsDelimiter: true,
                     depth: depth + 1
                 )
                 if cleaned != decoded,
@@ -745,8 +763,11 @@ private enum HARRedactor {
         return sensitiveParameters.contains(name)
     }
 
-    private static func isParameterStart(_ byte: UInt8) -> Bool {
-        byte == UInt8(ascii: "?") || byte == UInt8(ascii: "&")
+    private static func isParameterStart(_ byte: UInt8, treatHashAsDelimiter: Bool) -> Bool {
+        if !treatHashAsDelimiter {
+            return byte == UInt8(ascii: "&")
+        }
+        return byte == UInt8(ascii: "?") || byte == UInt8(ascii: "&")
             || byte == UInt8(ascii: "#") || byte == UInt8(ascii: ";")
     }
 
@@ -828,6 +849,11 @@ private struct HARCookie: Encodable {
     var httpOnly: Bool?
     var secure: Bool?
     var sameSite: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, value, path, domain, expires, httpOnly, secure
+        case sameSite = "_sameSite"
+    }
 }
 
 private struct HARPostData: Encodable {

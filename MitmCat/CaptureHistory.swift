@@ -362,9 +362,24 @@ enum HistoryPersistence {
 
     fileprivate static func clearAllSessions() {
         access {
-            _ = try readIndex()
-            for (_, url) in try sessionFiles() {
-                try files.removeItem(at: url)
+            if files.fileExists(atPath: sessionsDirectory.path) {
+                let items = try files.contentsOfDirectory(at: sessionsDirectory, includingPropertiesForKeys: nil)
+                for url in items {
+                    try? files.removeItem(at: url)
+                }
+            }
+            if files.fileExists(atPath: storageDirectory.path) {
+                let topItems = try files.contentsOfDirectory(at: storageDirectory, includingPropertiesForKeys: nil)
+                for url in topItems {
+                    let name = url.lastPathComponent
+                    if name == "sessions.json"
+                        || name.hasPrefix("sessions.json.migrated")
+                        || name.hasPrefix("sessions.json.corrupted")
+                        || name.hasPrefix("sessions_index.json.corrupted")
+                    {
+                        try? files.removeItem(at: url)
+                    }
+                }
             }
             try write([CaptureSessionMeta](), to: indexURL)
         }

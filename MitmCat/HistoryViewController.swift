@@ -154,7 +154,7 @@ final class HistoryViewController: UIViewController {
     private func confirmClearSessions() {
         let alert = UIAlertController(title: "清空所有捕获会话？", message: nil, preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(title: "清空 \(store.sessions.count) 个会话", style: .destructive) { [weak self] _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 await self?.store.clearAllSessions()
             }
         })
@@ -225,6 +225,9 @@ extension HistoryViewController: UITableViewDataSource, UITableViewDelegate {
                 )
                 return cell
             }
+            guard store.sessions.indices.contains(indexPath.row) else {
+                return UITableViewCell()
+            }
             let cell = tableView.dequeueReusableCell(withIdentifier: SessionTableViewCell.reuseIdentifier, for: indexPath) as! SessionTableViewCell
             let session = store.sessions[indexPath.row]
             cell.configure(session: session, isActive: session.id == store.activeSessionID)
@@ -239,6 +242,9 @@ extension HistoryViewController: UITableViewDataSource, UITableViewDelegate {
                     showReset: false
                 )
                 return cell
+            }
+            guard store.favorites.indices.contains(indexPath.row) else {
+                return UITableViewCell()
             }
             let cell = tableView.dequeueReusableCell(withIdentifier: CaptureTableViewCell.reuseIdentifier, for: indexPath) as! CaptureTableViewCell
             let item = store.favorites[indexPath.row]
@@ -307,7 +313,7 @@ extension HistoryViewController: UITableViewDataSource, UITableViewDelegate {
                     image: UIImage(systemName: "trash"),
                     attributes: .destructive
                 ) { [weak self] _ in
-                    Task { @MainActor in
+                    Task { @MainActor [weak self] in
                         await self?.store.deleteSession(session)
                     }
                 }
@@ -701,7 +707,7 @@ final class SessionDetailViewController: UIViewController {
         guard let session else { return }
         let alert = UIAlertController(title: "删除此捕获会话？", message: nil, preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(title: "删除会话", style: .destructive) { [weak self] _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 await self?.store.deleteSession(session)
                 self?.navigationController?.popViewController(animated: true)
             }
@@ -749,7 +755,7 @@ extension SessionDetailViewController: UITableViewDataSource, UITableViewDelegat
     }
 
     func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
-        guard section == 1, let session else { return nil }
+        guard section == 1, session != nil else { return nil }
         let container = UIView()
         let left = UILabel()
         left.text = "流量"
