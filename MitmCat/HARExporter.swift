@@ -90,11 +90,15 @@ enum HARExporter {
         }
 
         // Parse each date once; entries with an unparsable date go last.
-        let ordered = httpCaptures
-            .map { (date: $0.startedDate ?? Date.distantFuture, capture: $0) }
-            .sorted { lhs, rhs in
-                lhs.date == rhs.date ? lhs.capture.id < rhs.capture.id : lhs.date < rhs.date
+        let dated: [(date: Date, capture: Capture)] = httpCaptures.map { capture in
+            (date: capture.startedDate ?? Date.distantFuture, capture: capture)
+        }
+        let ordered = dated.sorted { lhs, rhs in
+            if lhs.date != rhs.date {
+                return lhs.date < rhs.date
             }
+            return lhs.capture.id < rhs.capture.id
+        }
 
         let fileURL = try makeTemporaryFile(stem: fileStem)
         let handle: FileHandle
