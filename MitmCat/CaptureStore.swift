@@ -7,29 +7,67 @@ import UIKit
 final class CaptureStore: ObservableObject {
     let tunnel = TunnelManager()
 
-    @Published private(set) var captures: [Capture] = []
+    @Published private(set) var captures: [Capture] = [] {
+        didSet {
+            filteredCache = nil
+            countsCache = nil
+            totalsCache = nil
+        }
+    }
     @Published private(set) var sessions: [CaptureSession] = []
     @Published private(set) var favorites: [FavoriteCapture] = []
     @Published private(set) var activeSessionID: UUID?
     @Published private(set) var activeSessionDroppedCount: Int64 = 0
 
-    @Published var searchText: String = ""
-    @Published var selectedFilter: CaptureFilter = .all
-    @Published var excludedCategories: Set<CaptureResourceCategory> = []
+    @Published var searchText: String = "" {
+        didSet { if searchText != oldValue { filteredCache = nil } }
+    }
+    @Published var selectedFilter: CaptureFilter = .all {
+        didSet { if selectedFilter != oldValue { filteredCache = nil } }
+    }
+    @Published var excludedCategories: Set<CaptureResourceCategory> = [] {
+        didSet {
+            if excludedCategories != oldValue {
+                filteredCache = nil
+                countsCache = nil
+            }
+        }
+    }
     @Published private(set) var isStartingVPN: Bool = false
     @Published private(set) var proxyLog: String = ""
     @Published private(set) var isLoadingLog: Bool = false
 
     private var refreshTimer: Timer?
     private var cancellables: Set<AnyCancellable> = []
-    private var shouldStartFreshSession: Bool = false
-    private var isRefreshingCaptures: Bool = false
+    private var shouldStartFreshSession = false
+    private var disconnectRequested = false
+    private var needsRemoteClear = false
+    private var clearingRemote = false
+    private var syncEpoch: Int64 = 0
+    private var lastSyncedID: Int64 = 0
+    private var storedBodyBytes = 0
+    private var sessionGeneration: Int = 0
+    private var refreshingGeneration: Int?
+    private var displayedSessionID: UUID?
+    private var historyLoad: Task<Void, Never>?
+    private var persistenceTail: Task<Void, Never>?
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var filteredCache: [Capture]?
+    private var countsCache: [CaptureFilter: Int]?
+    private var totalsCache: (errors: Int, bytes: Int64)?
     private var favoriteIDs: Set<String> = []
 
     init() {
-        sessions = HistoryPersistence.loadSessions()
         favorites = HistoryPersistence.loadFavorites()
         favoriteIDs = Set(favorites.map(\.id))
+        // 首次迁移或索引重建可能涉及所有正文，也放在后台执行。
+        historyLoad = Task { [weak self] in
+            let summaries = await SessionPersistenceActor.shared.loadSessionSummaries()
+            guard let self, !Task.isCancelled else { return }
+            self.sessions = summaries
+            self.historyLoad = nil
+        }
+        persistenceTail = historyLoad
 
         tunnel.objectWillChange
             .sink { [weak self] _ in
@@ -40,11 +78,12 @@ final class CaptureStore: ObservableObject {
         tunnel.$status
             .removeDuplicates()
             .sink { [weak self] status in
-                guard let self else { return }
-                Task { @MainActor in
-                    await self.handleStatusChange(status)
-                }
+                self?.handleStatusChange(status)
             }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in self?.flushInBackground() }
             .store(in: &cancellables)
 
         startTimer()
@@ -71,27 +110,43 @@ final class CaptureStore: ObservableObject {
     }
 
     var filteredCaptures: [Capture] {
-        currentFilterCriteria.filter(captures)
+        if let filteredCache { return filteredCache }
+        let result = currentFilterCriteria.filter(captures)
+        filteredCache = result
+        return result
     }
 
-    var errorCount: Int {
-        captures.reduce(0) { $0 + ($1.hasError ? 1 : 0) }
+    private var totals: (errors: Int, bytes: Int64) {
+        if let totalsCache { return totalsCache }
+        var result = (errors: 0, bytes: Int64(0))
+        for capture in captures {
+            if capture.hasError { result.errors += 1 }
+            result.bytes += capture.reqSize + capture.respSize
+        }
+        totalsCache = result
+        return result
     }
 
-    var totalBytes: Int64 {
-        captures.reduce(0) { $0 + $1.reqSize + $1.respSize }
-    }
+    var errorCount: Int { totals.errors }
+    var totalBytes: Int64 { totals.bytes }
 
     var isFiltered: Bool {
         currentFilterCriteria.hasActiveFilters
     }
 
     func count(for filter: CaptureFilter) -> Int {
-        let base = excludedCategories.isEmpty
-            ? captures
-            : captures.filter { !excludedCategories.contains($0.resourceCategory) }
-        if filter == .all { return base.count }
-        return base.reduce(0) { $0 + (filter.matches($1) ? 1 : 0) }
+        if let countsCache { return countsCache[filter, default: 0] }
+        // 与原列表一致，快捷筛选计数只受资源排除项影响。
+        var counts: [CaptureFilter: Int] = [:]
+        let filters = CaptureFilter.allCases
+        for capture in captures {
+            if !excludedCategories.isEmpty && excludedCategories.contains(capture.resourceCategory) { continue }
+            for item in filters where item.matches(capture) {
+                counts[item, default: 0] += 1
+            }
+        }
+        countsCache = counts
+        return counts[filter, default: 0]
     }
 
     func toggleExcludedCategory(_ category: CaptureResourceCategory) {
@@ -115,12 +170,29 @@ final class CaptureStore: ObservableObject {
     }
 
     func loadCaptures(for sessionID: UUID) async -> [Capture] {
-        sessions.first { $0.id == sessionID }?.captures ?? []
+        let generation = sessionGeneration
+        if let historyLoad { await historyLoad.value }
+        guard generation == sessionGeneration, !Task.isCancelled,
+              let session = sessions.first(where: { $0.id == sessionID }) else { return [] }
+        if session.isCapturesLoaded { return session.captures }
+        // 刚结束的会话可能已经切换为摘要，但最终快照还在等待提交。
+        await persistenceTail?.value
+        guard generation == sessionGeneration, !Task.isCancelled else { return [] }
+        let loaded = await HistoryPersistence.loadCaptures(for: sessionID)
+        guard generation == sessionGeneration, !Task.isCancelled,
+              let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return [] }
+        if sessions[index].isCapturesLoaded { return sessions[index].captures }
+        guard !loaded.isEmpty || session.requestCount == 0 else { return [] }
+        var updated = sessions[index]
+        updated.captures = loaded
+        updated.isCapturesLoaded = true
+        sessions[index] = updated
+        return loaded
     }
 
     func makeCurrentSessionExportContext() -> HARExportContext? {
         guard !captures.isEmpty else { return nil }
-        let activeSession = activeSessionID.flatMap { id in sessions.first { $0.id == id } }
+        let activeSession = displayedSessionID.flatMap { id in sessions.first { $0.id == id } }
         let startedAt = activeSession?.startedAt ?? captures.last?.startedDate ?? Date()
         return HARExportContext(
             title: "当前会话",
@@ -135,9 +207,10 @@ final class CaptureStore: ObservableObject {
         for sessionID: UUID,
         filterCriteria: CaptureFilterCriteria = CaptureFilterCriteria()
     ) async -> HARExportContext? {
-        guard let session = sessions.first(where: { $0.id == sessionID }) else { return nil }
+        let generation = sessionGeneration
         let loaded = await loadCaptures(for: sessionID)
-        guard !loaded.isEmpty else { return nil }
+        guard generation == sessionGeneration, !Task.isCancelled, !loaded.isEmpty,
+              let session = sessions.first(where: { $0.id == sessionID }) else { return nil }
         return HARExportContext(
             title: session.formattedCompactDateTime,
             sessionStartedAt: session.startedAt,
@@ -147,8 +220,41 @@ final class CaptureStore: ObservableObject {
         )
     }
 
+    // 独立 Task 进入 actor 的顺序没有保证。串联提交，删除、清空和刷盘都排在此前的快照之后。
+    @discardableResult
+    private func enqueuePersistence(
+        _ operation: @escaping @Sendable (SessionPersistenceActor) async -> Void
+    ) -> Task<Void, Never> {
+        let previous = persistenceTail
+        let task = Task {
+            await previous?.value
+            await operation(.shared)
+        }
+        persistenceTail = task
+        return task
+    }
+
     func flushPendingPersistence() {
-        HistoryPersistence.saveSessions(sessions)
+        enqueuePersistence { await $0.flushNow() }
+    }
+
+    private func flushInBackground() {
+        endBackgroundTask()
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "保存捕获会话") { [weak self] in
+            self?.endBackgroundTask()
+        }
+        let identifier = backgroundTask
+        let work = enqueuePersistence { await $0.flushNow() }
+        Task {
+            await work.value
+            if backgroundTask == identifier { endBackgroundTask() }
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     // MARK: - VPN Control
@@ -159,28 +265,40 @@ final class CaptureStore: ObservableObject {
         Haptics.impact(.medium)
         if !enabled {
             shouldStartFreshSession = false
+            disconnectRequested = true
+            finalizeActiveSession()
             tunnel.disconnect()
             return
         }
+        sessionGeneration &+= 1
+        disconnectRequested = false
         shouldStartFreshSession = true
         isStartingVPN = true
         Task { @MainActor in
             await tunnel.connect()
             isStartingVPN = false
+            if tunnel.lastError != nil { shouldStartFreshSession = false }
         }
     }
 
-    private func handleStatusChange(_ status: NEVPNStatus) async {
+    private func handleStatusChange(_ status: NEVPNStatus) {
         switch status {
         case .connected:
+            disconnectRequested = false
             if shouldStartFreshSession {
-                shouldStartFreshSession = false
-                _ = await tunnel.sendMessage("__clear_captures__")
-                captures = []
-                beginSession(startedAt: Date(), initialCaptures: [])
+                finalizeActiveSession()
+                resetDisplayedSession()
+                needsRemoteClear = true
+            } else if activeSessionID == nil {
+                resetDisplayedSession()
             }
-            await refreshCaptures()
-        case .disconnected, .invalid:
+            let generation = sessionGeneration
+            Task {
+                guard generation == sessionGeneration else { return }
+                await refreshCaptures()
+            }
+        case .disconnecting, .disconnected, .invalid:
+            needsRemoteClear = false
             finalizeActiveSession()
         default:
             break
@@ -189,77 +307,193 @@ final class CaptureStore: ObservableObject {
 
     // MARK: - Captures & Sessions
 
+    private func canRefresh(_ generation: Int) -> Bool {
+        generation == sessionGeneration && !Task.isCancelled && !disconnectRequested
+            && tunnel.status == .connected && UIApplication.shared.applicationState != .background
+    }
+
+    // 清空未确认前禁止拉取旧数据。若两个通道都失败，下一轮刷新先重试清空。
+    private func clearRemoteIfNeeded(generation: Int) async -> Bool {
+        guard canRefresh(generation), !clearingRemote else { return false }
+        guard needsRemoteClear else { return true }
+        clearingRemote = true
+        defer { clearingRemote = false }
+        let reply = await tunnel.sendMessage("__clear_captures__")
+        guard generation == sessionGeneration, reply == Data("ok".utf8) else { return false }
+        needsRemoteClear = false
+        return true
+    }
+
     func refreshCaptures() async {
-        guard tunnel.status == .connected, !isRefreshingCaptures else { return }
-        isRefreshingCaptures = true
-        defer { isRefreshingCaptures = false }
-
-        let lastID = captures.first?.id ?? 0
-        guard let data = await tunnel.sendMessage("__captures_since__:\(lastID)") else { return }
-        guard let decoded = try? JSONDecoder().decode([Capture].self, from: data), !decoded.isEmpty else {
-            return
+        var generation = sessionGeneration
+        guard canRefresh(generation), refreshingGeneration != generation, !clearingRemote else { return }
+        refreshingGeneration = generation
+        defer {
+            if refreshingGeneration == generation { refreshingGeneration = nil }
         }
-        let existingIDs = Set(captures.map(\.id))
-        let fresh = decoded.filter { !existingIDs.contains($0.id) }
-        guard !fresh.isEmpty else { return }
 
-        var merged = fresh + captures
-        if merged.count > 500 {
-            merged.removeSubrange(500...)
+        if let historyLoad { await historyLoad.value }
+        guard canRefresh(generation), await clearRemoteIfNeeded(generation: generation),
+              canRefresh(generation) else { return }
+        if shouldStartFreshSession {
+            shouldStartFreshSession = false
+            beginSession(startedAt: Date())
+        }
+
+        for _ in 0..<20 {
+            guard canRefresh(generation),
+                  let page = await tunnel.fetchCapturesPage(epoch: syncEpoch, afterID: lastSyncedID),
+                  canRefresh(generation) else { return }
+
+            if page.epoch != syncEpoch {
+                if syncEpoch != 0 {
+                    // 扩展重启后 ID 会从头分配，保留上一轮记录并分开两个会话。
+                    finalizeActiveSession()
+                    resetDisplayedSession()
+                    generation = sessionGeneration
+                    refreshingGeneration = generation
+                }
+                syncEpoch = page.epoch
+                lastSyncedID = 0
+            }
+
+            let cursor = lastSyncedID
+            var offset = 0
+            while offset < page.items.count {
+                guard canRefresh(generation) else { return }
+                let start = offset
+                let afterID = lastSyncedID
+                let batch = await Task.detached(priority: .userInitiated) {
+                    // 扩展按完成入库的顺序递增分配 ID，游标也能挡住重复页与页内重复项。
+                    var fresh: [Capture] = []
+                    var bytes = 0
+                    var end = start
+                    // 传输上限只约束压缩后的大小，分批合并以限制解码峰值。
+                    while end < page.items.count && bytes < 8 * 1024 * 1024 {
+                        let capture = page.items[end]
+                        end += 1
+                        guard capture.id > (fresh.last?.id ?? afterID) else { continue }
+                        let decoded = CaptureBodyDecoder.decodeIfNeeded(capture)
+                        bytes += decoded.storedBodyByteCount
+                        fresh.append(decoded)
+                    }
+                    return (items: fresh, bytes: bytes, end: end)
+                }.value
+                guard canRefresh(generation) else { return }
+                offset = batch.end
+                guard let newest = batch.items.last else { continue }
+                if activeSessionDroppedCount != page.dropped { activeSessionDroppedCount = page.dropped }
+                if activeSessionID == nil {
+                    beginSession(startedAt: batch.items.first?.startedDate ?? Date())
+                }
+                mergeCaptures(batch.items, bodyBytes: batch.bytes)
+                lastSyncedID = newest.id
+                syncCapturesToActiveSession()
+            }
+            if activeSessionDroppedCount != page.dropped {
+                activeSessionDroppedCount = page.dropped
+                syncCapturesToActiveSession()
+            }
+            lastSyncedID = max(lastSyncedID, page.nextAfter)
+            guard page.hasMore, lastSyncedID > cursor else { break }
+        }
+    }
+
+    private func mergeCaptures(_ fresh: [Capture], bodyBytes: Int) {
+        var merged = Array(fresh.reversed()) + captures
+        let bodyBudget = 64 * 1024 * 1024
+        storedBodyBytes += bodyBytes
+        // 两轮均从最旧的请求开始，优先回收媒体、二进制和大正文。
+        for priorityOnly in [true, false] {
+            guard storedBodyBytes > bodyBudget else { break }
+            for index in merged.indices.reversed() {
+                let size = merged[index].storedBodyByteCount
+                guard size > 0 else { continue }
+                if priorityOnly && size < 128 * 1024 {
+                    switch merged[index].resourceCategory {
+                    case .image, .media, .font, .binary: break
+                    default: continue
+                    }
+                }
+                merged[index] = merged[index].evictingBodies()
+                storedBodyBytes -= size
+                if storedBodyBytes <= bodyBudget { break }
+            }
+        }
+        if merged.count > 5_000 {
+            for item in merged[5_000...] { storedBodyBytes -= item.storedBodyByteCount }
+            merged.removeSubrange(5_000...)
         }
         captures = merged
-        syncCapturesToActiveSession(merged)
     }
 
-    private func beginSession(startedAt: Date, initialCaptures: [Capture]) {
-        finalizeActiveSession()
+    private func beginSession(startedAt: Date) {
         let session = CaptureSession(
-            id: UUID(),
-            startedAt: startedAt,
-            endedAt: nil,
-            captures: initialCaptures
+            id: UUID(), startedAt: startedAt, captures: [], droppedCount: activeSessionDroppedCount
         )
         activeSessionID = session.id
+        displayedSessionID = session.id
         sessions.insert(session, at: 0)
-        HistoryPersistence.saveSessions(sessions)
     }
 
-    private func syncCapturesToActiveSession(_ decoded: [Capture]) {
-        if let activeID = activeSessionID,
-           let idx = sessions.firstIndex(where: { $0.id == activeID }) {
-            sessions[idx].captures = decoded
-            HistoryPersistence.saveSessions(sessions)
-        } else if !decoded.isEmpty {
-            let inferredStart = decoded.last?.parsedDate ?? Date()
-            beginSession(startedAt: inferredStart, initialCaptures: decoded)
+    private func syncCapturesToActiveSession() {
+        guard let id = activeSessionID, let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        var session = sessions[index]
+        session.captures = captures
+        session.droppedCount = activeSessionDroppedCount
+        sessions[index] = session
+        guard !captures.isEmpty else { return }
+        // 空连接不挤占历史名额。磁盘上的旧会话由新快照写入时一并淘汰。
+        if sessions.count > HistoryPersistence.maxSessions {
+            sessions.removeSubrange(HistoryPersistence.maxSessions...)
         }
+        enqueuePersistence { [session] in await $0.scheduleSave(session) }
     }
 
     private func finalizeActiveSession() {
-        guard let activeID = activeSessionID else { return }
+        sessionGeneration &+= 1
+        syncEpoch = 0
+        lastSyncedID = 0
+        guard let id = activeSessionID else { return }
         activeSessionID = nil
-        if let idx = sessions.firstIndex(where: { $0.id == activeID }) {
-            if sessions[idx].captures.isEmpty {
-                sessions.remove(at: idx)
-            } else {
-                sessions[idx].endedAt = Date()
-            }
-            HistoryPersistence.saveSessions(sessions)
+        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        if sessions[index].captures.isEmpty {
+            sessions.remove(at: index)
+            displayedSessionID = nil
+            enqueuePersistence { await $0.deleteSession(id: id) }
+        } else {
+            sessions[index].endedAt = Date()
+            let session = sessions[index]
+            enqueuePersistence { await $0.scheduleSave(session) }
         }
+        flushPendingPersistence()
+    }
+
+    private func resetDisplayedSession() {
+        if let id = displayedSessionID, let index = sessions.firstIndex(where: { $0.id == id }) {
+            sessions[index] = CaptureSessionMeta(sessions[index]).summary
+        }
+        displayedSessionID = nil
+        activeSessionID = nil
+        activeSessionDroppedCount = 0
+        syncEpoch = 0
+        lastSyncedID = 0
+        storedBodyBytes = 0
+        captures = []
     }
 
     func deleteSession(_ session: CaptureSession) async {
+        guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
         Haptics.impact(.light)
-        let isDeletingActive = (session.id == activeSessionID)
-        sessions.removeAll { $0.id == session.id }
-        if isDeletingActive {
-            activeSessionID = nil
-            captures = []
-            if tunnel.status == .connected {
-                _ = await tunnel.sendMessage("__clear_captures__")
-            }
+        sessionGeneration &+= 1
+        sessions.remove(at: index)
+        let deletion = enqueuePersistence { await $0.deleteSession(id: session.id) }
+        if session.id == displayedSessionID {
+            resetDisplayedSession()
+            needsRemoteClear = tunnel.isConnectedOrConnecting
+            _ = await clearRemoteIfNeeded(generation: sessionGeneration)
         }
-        HistoryPersistence.saveSessions(sessions)
+        await deletion.value
     }
 
     func deleteSessions(at offsets: IndexSet) {
@@ -276,16 +510,23 @@ final class CaptureStore: ObservableObject {
 
     func clearAllSessions() async {
         Haptics.impact(.light)
+        sessionGeneration &+= 1
+        historyLoad?.cancel()
+        historyLoad = nil
         sessions = []
-        activeSessionID = nil
-        captures = []
-        if tunnel.status == .connected {
-            _ = await tunnel.sendMessage("__clear_captures__")
-        }
-        HistoryPersistence.saveSessions(sessions)
+        resetDisplayedSession()
+        let clearing = enqueuePersistence { await $0.clearAllSessions() }
+        needsRemoteClear = tunnel.isConnectedOrConnecting
+        _ = await clearRemoteIfNeeded(generation: sessionGeneration)
+        await clearing.value
     }
 
     // MARK: - Favorites
+
+    private func persistFavorites() {
+        let snapshot = favorites
+        enqueuePersistence { await $0.saveFavorites(snapshot) }
+    }
 
     func isFavorite(_ capture: Capture) -> Bool {
         favoriteIDs.contains(capture.fingerprint)
@@ -298,13 +539,13 @@ final class CaptureStore: ObservableObject {
         if favoriteIDs.contains(key) {
             favoriteIDs.remove(key)
             favorites.removeAll { $0.id == key }
-            HistoryPersistence.saveFavorites(favorites)
+            persistFavorites()
             return false
         } else {
             favoriteIDs.insert(key)
             let entry = FavoriteCapture(capture: capture, savedAt: Date())
             favorites.insert(entry, at: 0)
-            HistoryPersistence.saveFavorites(favorites)
+            persistFavorites()
             return true
         }
     }
@@ -313,7 +554,7 @@ final class CaptureStore: ObservableObject {
         Haptics.impact(.light)
         favoriteIDs.remove(favorite.id)
         favorites.removeAll { $0.id == favorite.id }
-        HistoryPersistence.saveFavorites(favorites)
+        persistFavorites()
     }
 
     func removeFavorites(at offsets: IndexSet) {
@@ -325,15 +566,17 @@ final class CaptureStore: ObservableObject {
         for id in removedIDs {
             favoriteIDs.remove(id)
         }
-        favorites.remove(atOffsets: offsets)
-        HistoryPersistence.saveFavorites(favorites)
+        for index in offsets.reversed() where favorites.indices.contains(index) {
+            favorites.remove(at: index)
+        }
+        persistFavorites()
     }
 
     func clearAllFavorites() {
         Haptics.impact(.light)
         favoriteIDs.removeAll()
         favorites = []
-        HistoryPersistence.saveFavorites(favorites)
+        persistFavorites()
     }
 
     // MARK: - Proxy Logs

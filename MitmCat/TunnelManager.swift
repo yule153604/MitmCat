@@ -33,6 +33,8 @@ final class TunnelManager: ObservableObject {
     private var statusObserver: NSObjectProtocol?
     private var controlToken: String?
     private var preferLoopbackControl = false
+    private var consecutiveIPCFailures = 0
+    private var transportGeneration = 0
     private var loggedTransport: String?
 
     private static let logTimeFormatter: DateFormatter = {
@@ -51,7 +53,7 @@ final class TunnelManager: ObservableObject {
 
     private func describeError(_ error: Error) -> String {
         let ns = error as NSError
-        return "\(error.localizedDescription) (\(ns.domain) code=\(ns.code))"
+        return "\(error.localizedDescription)（\(ns.domain)，错误码 \(ns.code)）"
     }
 
     var activeTransportDescription: String {
@@ -66,13 +68,20 @@ final class TunnelManager: ObservableObject {
         loggedTransport = nil
     }
 
+    private func resetTransport() {
+        transportGeneration &+= 1
+        consecutiveIPCFailures = 0
+        preferLoopbackControl = false
+        loggedTransport = nil
+    }
+
     private lazy var loopbackSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.urlCache = nil
-        config.timeoutIntervalForRequest = 3
-        config.timeoutIntervalForResource = 5
+        config.timeoutIntervalForRequest = 5
+        config.timeoutIntervalForResource = 10
         return URLSession(configuration: config)
     }()
 
@@ -89,11 +98,10 @@ final class TunnelManager: ObservableObject {
                     let previous = self.status
                     self.status = connection.status
                     if previous != connection.status {
-                        self.appendDiagnostic("VPN 状态: \(self.statusText) (\(connection.status.rawValue))")
+                        self.appendDiagnostic("VPN 状态：\(self.statusText)（\(connection.status.rawValue)）")
                     }
                     if connection.status == .disconnected || connection.status == .invalid {
-                        self.preferLoopbackControl = false
-                        self.loggedTransport = nil
+                        self.resetTransport()
                     }
                 } else {
                     await self.reload()
@@ -152,20 +160,23 @@ final class TunnelManager: ObservableObject {
             }) {
                 self.manager = manager
                 self.status = manager.connection.status
+                if status == .disconnected || status == .invalid {
+                    resetTransport()
+                }
                 if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
                    let savedToken = proto.providerConfiguration?[Self.controlTokenKey] as? String,
                    !savedToken.isEmpty
                 {
                     self.controlToken = savedToken
                 }
-                appendDiagnostic("已加载 VPN 配置 (\(Self.providerBundleIdentifier)), 状态=\(statusText)")
+                appendDiagnostic("已加载 VPN 配置（\(Self.providerBundleIdentifier)），状态：\(statusText)")
             } else {
                 appendDiagnostic("没有已保存的 VPN 配置 (\(Self.providerBundleIdentifier))")
             }
             self.lastError = nil
         } catch {
-            self.lastError = error.localizedDescription
-            appendDiagnostic("loadAllFromPreferences 失败: \(describeError(error))")
+            self.lastError = "加载 VPN 配置失败：\(error.localizedDescription)"
+            appendDiagnostic("加载 VPN 配置失败：\(describeError(error))")
         }
     }
 
@@ -187,49 +198,73 @@ final class TunnelManager: ObservableObject {
             try await manager.loadFromPreferences()
             self.manager = manager
             self.controlToken = token
-            self.preferLoopbackControl = false
-            self.loggedTransport = nil
+            resetTransport()
             self.status = manager.connection.status
             try manager.connection.startVPNTunnel(options: [
                 "mitmcat_token": token as NSString,
             ])
-            appendDiagnostic("已请求 startVPNTunnel")
+            appendDiagnostic("已请求启动 VPN 隧道")
             lastError = nil
         } catch {
-            lastError = error.localizedDescription
-            appendDiagnostic("连接失败: \(describeError(error))")
+            lastError = "连接 VPN 失败：\(error.localizedDescription)"
+            appendDiagnostic("连接 VPN 失败：\(describeError(error))")
         }
     }
 
     func disconnect() {
-        preferLoopbackControl = false
-        loggedTransport = nil
+        resetTransport()
         appendDiagnostic("正在停止隧道…")
         manager?.connection.stopVPNTunnel()
     }
 
+    func fetchCapturesPage(
+        epoch: Int64, afterID: Int64, maxBytes: Int = 786_432
+    ) async -> CapturePageResponse? {
+        let command = "__captures_page__:\(epoch):\(afterID):\(maxBytes)"
+        guard let data = await sendMessage(command) else { return nil }
+        do {
+            return try await Task.detached(priority: .userInitiated) {
+                try JSONDecoder().decode(CapturePageResponse.self, from: data)
+            }.value
+        } catch {
+            appendDiagnostic("捕获分页数据解析失败：\(describeError(error))")
+            return nil
+        }
+    }
+
     func sendMessage(_ message: String) async -> Data? {
-        if preferLoopbackControl, let data = await sendLoopbackControl(message) {
-            return data
+        let generation = transportGeneration
+        let triedLoopback = preferLoopbackControl
+        if triedLoopback {
+            let data = await sendLoopbackControl(message)
+            guard generation == transportGeneration else { return nil }
+            if let data { return data }
+            preferLoopbackControl = false
         }
 
-        if let ipcData = await sendProviderIPC(message) {
+        let ipcData = await sendProviderIPC(message)
+        guard generation == transportGeneration else { return nil }
+        if let ipcData, !ipcData.isEmpty || message == "__log__" {
+            consecutiveIPCFailures = 0
+            preferLoopbackControl = false
             if loggedTransport != "ipc" {
                 loggedTransport = "ipc"
-                appendDiagnostic("扩展通道: 扩展 IPC")
+                appendDiagnostic("扩展通道：扩展 IPC")
             }
             return ipcData
         }
 
-        if let data = await sendLoopbackControl(message) {
+        consecutiveIPCFailures += 1
+        guard !triedLoopback, let data = await sendLoopbackControl(message),
+              generation == transportGeneration else { return nil }
+        if consecutiveIPCFailures >= 2 {
             preferLoopbackControl = true
             if loggedTransport != "loopback" {
                 loggedTransport = "loopback"
-                appendDiagnostic("扩展 IPC 返回空，已切换为环回 127.0.0.1:\(Self.proxyPort)")
+                appendDiagnostic("扩展 IPC 连续失败，已切换为环回 127.0.0.1:\(Self.proxyPort)")
             }
-            return data
         }
-        return nil
+        return data
     }
 
     private func sendProviderIPC(_ message: String) async -> Data? {
@@ -237,28 +272,17 @@ final class TunnelManager: ObservableObject {
             return nil
         }
         return await withCheckedContinuation { continuation in
-            let lock = NSLock()
-            var resumed = false
-            let finish: @Sendable (Data?) -> Void = { data in
-                lock.lock()
-                let shouldResume = !resumed
-                resumed = true
-                lock.unlock()
-                if shouldResume {
-                    continuation.resume(returning: data)
-                }
-            }
-
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.5) {
-                finish(nil)
+            let reply = IPCReply(continuation)
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3.5) {
+                reply.finish(nil)
             }
 
             do {
                 try session.sendProviderMessage(Data(message.utf8)) { response in
-                    finish(response)
+                    reply.finish(response)
                 }
             } catch {
-                finish(nil)
+                reply.finish(nil)
             }
         }
     }
@@ -267,7 +291,14 @@ final class TunnelManager: ObservableObject {
         guard let token = controlToken, !token.isEmpty else { return nil }
         let method: String
         let pathAndQuery: String
-        if message.hasPrefix("__captures_since__:") {
+        if message.hasPrefix("__captures_page__:") {
+            let parts = message.dropFirst("__captures_page__:".count)
+                .split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 3, let epoch = Int64(parts[0]),
+                  let afterID = Int64(parts[1]), let maxBytes = Int(parts[2]) else { return nil }
+            method = "GET"
+            pathAndQuery = "/__mitmcat__/captures/page?epoch=\(epoch)&after=\(afterID)&maxBytes=\(maxBytes)"
+        } else if message.hasPrefix("__captures_since__:") {
             let afterID = String(message.dropFirst("__captures_since__:".count))
             method = "GET"
             pathAndQuery = "/__mitmcat__/captures?after=\(afterID)"
@@ -327,5 +358,23 @@ final class TunnelManager: ObservableObject {
             return manager
         }
         return NETunnelProviderManager()
+    }
+}
+
+// 超时和扩展回调可能同时到达，只有先取走 continuation 的一方可以恢复任务。
+private final class IPCReply: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Data?, Never>?
+
+    init(_ continuation: CheckedContinuation<Data?, Never>) {
+        self.continuation = continuation
+    }
+
+    func finish(_ data: Data?) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: data)
     }
 }
