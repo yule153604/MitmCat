@@ -17,6 +17,8 @@ final class CaptureDetailViewController: UIViewController {
     private var favoriteActionRowButton: UIButton?
     private var favoriteBarItem: UIBarButtonItem?
     private var moreBarItem: UIBarButtonItem?
+    private var lastRenderedIsFavorite: Bool?
+    private var isExportingHAR = false
     private lazy var toast = ToastPresenter(hostView: view)
     private var cancellables: Set<AnyCancellable> = []
 
@@ -47,7 +49,7 @@ final class CaptureDetailViewController: UIViewController {
         updateSelectedTab()
 
         store.objectWillChange
-            .receive(on: RunLoop.main)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshFavoriteUI()
             }
@@ -69,7 +71,7 @@ final class CaptureDetailViewController: UIViewController {
         )
         let moreItem = UIBarButtonItem(
             image: UIImage(systemName: "ellipsis.circle"),
-            menu: makeMoreMenu()
+            menu: nil
         )
         favoriteBarItem = favItem
         moreBarItem = moreItem
@@ -79,6 +81,8 @@ final class CaptureDetailViewController: UIViewController {
 
     private func refreshFavoriteUI() {
         let isFav = store.isFavorite(capture)
+        guard lastRenderedIsFavorite != isFav else { return }
+        lastRenderedIsFavorite = isFav
         favoriteBarItem?.image = UIImage(systemName: isFav ? "star.fill" : "star")
         favoriteBarItem?.tintColor = isFav ? .systemOrange : nil
         favoriteBarItem?.accessibilityLabel = isFav ? "取消收藏" : "加入收藏"
@@ -88,7 +92,10 @@ final class CaptureDetailViewController: UIViewController {
 
     private func makeMoreMenu() -> UIMenu {
         let isFav = store.isFavorite(capture)
-        let favAction = UIAction(title: isFav ? "取消收藏" : "加入收藏") { [weak self] _ in
+        let favAction = UIAction(
+            title: isFav ? "取消收藏" : "加入收藏",
+            image: UIImage(systemName: isFav ? "star.slash" : "star")
+        ) { [weak self] _ in
             self?.toggleFavorite()
         }
 
@@ -102,16 +109,16 @@ final class CaptureDetailViewController: UIViewController {
                 self.toast.copy(self.capture.cURLCommand, label: "已复制 cURL")
             },
         ]
-        if !capture.respPreview.isEmpty {
+        let respBody = capture.displayRespBody
+        if !respBody.isEmpty {
             copyActions.append(UIAction(title: "复制响应体") { [weak self] _ in
-                guard let self else { return }
-                self.toast.copy(self.capture.respPreview, label: "已复制响应体")
+                self?.toast.copy(respBody, label: "已复制响应体")
             })
         }
-        if !capture.reqPreview.isEmpty {
+        let reqBody = capture.displayReqBody
+        if !reqBody.isEmpty {
             copyActions.append(UIAction(title: "复制请求体") { [weak self] _ in
-                guard let self else { return }
-                self.toast.copy(self.capture.reqPreview, label: "已复制请求体")
+                self?.toast.copy(reqBody, label: "已复制请求体")
             })
         }
 
@@ -120,10 +127,18 @@ final class CaptureDetailViewController: UIViewController {
             self.toast.copy(self.capture.detailText, label: "已复制完整报告")
         }
 
+        let exportHARAction = UIAction(
+            title: "导出为 HAR",
+            image: UIImage(systemName: "square.and.arrow.up")
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.exportSingleCaptureAsHAR(barButtonItem: self.moreBarItem)
+        }
+
         return UIMenu(children: [
             UIMenu(options: .displayInline, children: [favAction]),
             UIMenu(options: .displayInline, children: copyActions),
-            reportAction,
+            UIMenu(options: .displayInline, children: [reportAction, exportHARAction]),
         ])
     }
 
@@ -137,6 +152,61 @@ final class CaptureDetailViewController: UIViewController {
         let activity = UIActivityViewController(activityItems: [capture.detailText], applicationActivities: nil)
         activity.popoverPresentationController?.barButtonItem = sender
         present(activity, animated: true)
+    }
+
+    private func makeSingleCaptureFileStem() -> String {
+        let safeHost = capture.host
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "/", with: "_")
+        let base = safeHost.isEmpty ? "capture" : safeHost
+        return "mitmcat-\(base)-\(capture.id)"
+    }
+
+    private func exportSingleCaptureAsHAR(barButtonItem: UIBarButtonItem? = nil, sourceView: UIView? = nil) {
+        guard !isExportingHAR else { return }
+        isExportingHAR = true
+        Haptics.selection()
+
+        let captureToExport = capture
+        let fileStem = makeSingleCaptureFileStem()
+        let options = HARExportOptions(excludedCategories: [], includeBodies: true)
+
+        Task { @MainActor [weak self] in
+            defer { self?.isExportingHAR = false }
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try HARExporter.exportToTemporaryFile(
+                        captures: [captureToExport],
+                        options: options,
+                        fileStem: fileStem
+                    )
+                }.value
+
+                guard let self else {
+                    HARExporter.cleanupTemporaryFile(result.fileURL)
+                    return
+                }
+
+                let fileURL = result.fileURL
+                let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+                activity.completionWithItemsHandler = { _, _, _, _ in
+                    HARExporter.cleanupTemporaryFile(fileURL)
+                }
+                if let popover = activity.popoverPresentationController {
+                    if let barButtonItem {
+                        popover.barButtonItem = barButtonItem
+                    } else if let anchor = sourceView ?? self.view {
+                        popover.sourceView = anchor
+                        popover.sourceRect = sourceView != nil
+                            ? anchor.bounds
+                            : CGRect(x: anchor.bounds.midX, y: anchor.bounds.midY, width: 1, height: 1)
+                    }
+                }
+                self.present(activity, animated: true)
+            } catch {
+                self?.toast.show(error.localizedDescription)
+            }
+        }
     }
 
     private func setupLayout() {
@@ -326,6 +396,7 @@ final class CaptureDetailViewController: UIViewController {
             ("方法", capture.method),
             ("状态", capture.statusLabel),
             ("协议", capture.scheme.uppercased()),
+            ("HTTP 版本", capture.resolvedHTTPVersion),
             ("主机", capture.host),
             ("路径", capture.path.isEmpty ? "/" : capture.path),
             ("时间", capture.detailedTime),
@@ -333,6 +404,9 @@ final class CaptureDetailViewController: UIViewController {
             ("请求大小", "\(capture.formattedReqSize) (\(capture.reqSize) B)"),
             ("响应大小", "\(capture.formattedRespSize) (\(capture.respSize) B)"),
         ]
+        if let decodedSize = capture.respDecodedSize, decodedSize != capture.respSize {
+            rows.append(("解压后大小", "\(Capture.formatBytes(decodedSize)) (\(decodedSize) B)"))
+        }
         if let ct = capture.responseContentType {
             rows.append(("Content-Type", ct))
         }
@@ -349,25 +423,29 @@ final class CaptureDetailViewController: UIViewController {
 
         let actionsStack = UIStackView()
         actionsStack.axis = .vertical
-        let favBtn = makeActionRow(title: store.isFavorite(capture) ? "取消收藏" : "加入收藏") { [weak self] in
+        let favBtn = makeActionRow(title: store.isFavorite(capture) ? "取消收藏" : "加入收藏") { [weak self] _ in
             self?.toggleFavorite()
         }
         favoriteActionRowButton = favBtn
         actionsStack.addArrangedSubview(favBtn)
         actionsStack.addArrangedSubview(makeInsetDivider())
-        actionsStack.addArrangedSubview(makeActionRow(title: "复制 URL") { [weak self] in
+        actionsStack.addArrangedSubview(makeActionRow(title: "复制 URL") { [weak self] _ in
             guard let self else { return }
             self.toast.copy(self.capture.fullURL, label: "已复制 URL")
         })
         actionsStack.addArrangedSubview(makeInsetDivider())
-        actionsStack.addArrangedSubview(makeActionRow(title: "复制为 cURL") { [weak self] in
+        actionsStack.addArrangedSubview(makeActionRow(title: "复制为 cURL") { [weak self] _ in
             guard let self else { return }
             self.toast.copy(self.capture.cURLCommand, label: "已复制 cURL")
         })
         actionsStack.addArrangedSubview(makeInsetDivider())
-        actionsStack.addArrangedSubview(makeActionRow(title: "复制完整报告") { [weak self] in
+        actionsStack.addArrangedSubview(makeActionRow(title: "复制完整报告") { [weak self] _ in
             guard let self else { return }
             self.toast.copy(self.capture.detailText, label: "已复制完整报告")
+        })
+        actionsStack.addArrangedSubview(makeInsetDivider())
+        actionsStack.addArrangedSubview(makeActionRow(title: "导出为 HAR") { [weak self] button in
+            self?.exportSingleCaptureAsHAR(sourceView: button)
         })
         overviewContainer.addArrangedSubview(makeTitledCard(title: "操作", content: actionsStack))
     }
@@ -410,7 +488,7 @@ final class CaptureDetailViewController: UIViewController {
         return button
     }
 
-    private func makeActionRow(title: String, handler: @escaping () -> Void) -> UIButton {
+    private func makeActionRow(title: String, handler: @escaping (UIButton) -> Void) -> UIButton {
         let button = UIButton(type: .system)
         button.setTitle(title, for: .normal)
         button.titleLabel?.font = .preferredFont(forTextStyle: .subheadline)
@@ -418,7 +496,10 @@ final class CaptureDetailViewController: UIViewController {
         var config = UIButton.Configuration.plain()
         config.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14)
         button.configuration = config
-        button.addAction(UIAction { _ in handler() }, for: .touchUpInside)
+        button.addAction(UIAction { [weak button] _ in
+            guard let button else { return }
+            handler(button)
+        }, for: .touchUpInside)
         return button
     }
 
@@ -432,8 +513,10 @@ final class CaptureDetailViewController: UIViewController {
         )
         let bodyCard = BodyPreviewCardView(
             title: "请求体",
-            rawBody: capture.reqPreview,
+            rawBody: capture.displayReqBody,
             byteCount: capture.reqSize,
+            decodedByteCount: nil,
+            bodyState: capture.parsedReqBodyState,
             onCopy: { [weak self] text, label in self?.toast.copy(text, label: label) }
         )
         requestContainer.addArrangedSubview(headersCard)
@@ -443,8 +526,10 @@ final class CaptureDetailViewController: UIViewController {
     private func buildResponseSection() {
         let bodyCard = BodyPreviewCardView(
             title: "响应体",
-            rawBody: capture.respPreview,
+            rawBody: capture.displayRespBody,
             byteCount: capture.respSize,
+            decodedByteCount: capture.respDecodedSize,
+            bodyState: capture.parsedRespBodyState,
             onCopy: { [weak self] text, label in self?.toast.copy(text, label: label) }
         )
         let headersCard = HeadersCardView(
@@ -700,8 +785,15 @@ private final class HeadersCardView: UIView {
 // MARK: - Body Preview Card
 
 private final class BodyPreviewCardView: UIView {
+    private static let maxDisplayBytes = 64 * 1024
+
     private let rawBody: String
-    private let prettyJSONText: String?
+    private let rawUTF8Count: Int
+    private let isPreviewTruncated: Bool
+    private let previewRawText: String
+    private let prettyJSONPreviewText: String?
+    private let fullPrettyJSONText: String?
+    private let isPrettyPreviewTruncated: Bool
     private let onCopy: (String, String) -> Void
 
     private var prettyMode = true
@@ -709,20 +801,52 @@ private final class BodyPreviewCardView: UIView {
 
     private var prettyButton: UIButton?
     private var wrapButton: UIButton?
+    private var largeBodyBanner: UIView?
     private let wrappedTextView = UITextView()
     private let horizontalScroll = UIScrollView()
     private let unwrappedTextView = UITextView()
 
     private var displayedText: String {
-        if prettyMode, let pretty = prettyJSONText {
+        if prettyMode, let pretty = prettyJSONPreviewText {
             return pretty
         }
-        return rawBody
+        return previewRawText
     }
 
-    init(title: String, rawBody: String, byteCount: Int64, onCopy: @escaping (String, String) -> Void) {
+    init(
+        title: String,
+        rawBody: String,
+        byteCount: Int64,
+        decodedByteCount: Int64? = nil,
+        bodyState: CaptureBodyState = .complete,
+        onCopy: @escaping (String, String) -> Void
+    ) {
         self.rawBody = rawBody
-        self.prettyJSONText = Capture.prettyJSON(from: rawBody)
+        let utf8Count = rawBody.utf8.count
+        self.rawUTF8Count = utf8Count
+        let truncatedRaw = utf8Count > Self.maxDisplayBytes
+        self.isPreviewTruncated = truncatedRaw
+        self.previewRawText = truncatedRaw ? Self.utf8Prefix(rawBody, maxBytes: Self.maxDisplayBytes) : rawBody
+
+        if truncatedRaw {
+            self.fullPrettyJSONText = nil
+            self.prettyJSONPreviewText = nil
+            self.isPrettyPreviewTruncated = false
+        } else if let pretty = Capture.prettyJSON(from: rawBody, maxInputBytes: Self.maxDisplayBytes) {
+            self.fullPrettyJSONText = pretty
+            if pretty.utf8.count > Self.maxDisplayBytes {
+                self.prettyJSONPreviewText = Self.utf8Prefix(pretty, maxBytes: Self.maxDisplayBytes)
+                self.isPrettyPreviewTruncated = true
+            } else {
+                self.prettyJSONPreviewText = pretty
+                self.isPrettyPreviewTruncated = false
+            }
+        } else {
+            self.fullPrettyJSONText = nil
+            self.prettyJSONPreviewText = nil
+            self.isPrettyPreviewTruncated = false
+        }
+
         self.onCopy = onCopy
         super.init(frame: .zero)
 
@@ -735,11 +859,19 @@ private final class BodyPreviewCardView: UIView {
         titleLabel.text = title
         titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
         titleLabel.textColor = .secondaryLabel
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let sizeLabel = UILabel()
-        sizeLabel.text = Capture.formatBytes(byteCount)
+        if let decoded = decodedByteCount, decoded > 0, decoded != byteCount {
+            sizeLabel.text = "\(Capture.formatBytes(byteCount))→\(Capture.formatBytes(decoded))"
+        } else {
+            sizeLabel.text = Capture.formatBytes(byteCount)
+        }
         sizeLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
         sizeLabel.textColor = .secondaryLabel
+        sizeLabel.lineBreakMode = .byTruncatingTail
+        sizeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let leftStack = UIStackView(arrangedSubviews: [titleLabel, sizeLabel])
         leftStack.axis = .horizontal
@@ -749,14 +881,27 @@ private final class BodyPreviewCardView: UIView {
         let headerBar = UIStackView(arrangedSubviews: [leftStack, UIView()])
         headerBar.axis = .horizontal
         headerBar.alignment = .center
-        headerBar.spacing = 10
+        headerBar.spacing = 8
         headerBar.isLayoutMarginsRelativeArrangement = true
         headerBar.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14)
 
+        if let tag = bodyState.localizedTag {
+            let stateBadge = BadgeLabel()
+            stateBadge.text = tag
+            stateBadge.font = .systemFont(ofSize: 10.5, weight: .semibold)
+            stateBadge.textColor = .systemOrange
+            stateBadge.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.14)
+            stateBadge.contentInsets = UIEdgeInsets(top: 2, left: 6, bottom: 2, right: 6)
+            stateBadge.layer.cornerRadius = 5
+            headerBar.addArrangedSubview(stateBadge)
+        }
+
         if !rawBody.isEmpty {
-            if prettyJSONText != nil {
+            if prettyJSONPreviewText != nil {
                 let btn = UIButton(type: .system)
                 btn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
+                btn.setContentHuggingPriority(.required, for: .horizontal)
+                btn.setContentCompressionResistancePriority(.required, for: .horizontal)
                 btn.addAction(UIAction { [weak self] _ in
                     guard let self else { return }
                     self.prettyMode.toggle()
@@ -769,6 +914,8 @@ private final class BodyPreviewCardView: UIView {
 
             let wrapBtn = UIButton(type: .system)
             wrapBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
+            wrapBtn.setContentHuggingPriority(.required, for: .horizontal)
+            wrapBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
             wrapBtn.addAction(UIAction { [weak self] _ in
                 guard let self else { return }
                 self.wrapLines.toggle()
@@ -781,9 +928,19 @@ private final class BodyPreviewCardView: UIView {
             let copyBtn = UIButton(type: .system)
             copyBtn.setTitle("复制", for: .normal)
             copyBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
+            copyBtn.setContentHuggingPriority(.required, for: .horizontal)
+            copyBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
             copyBtn.addAction(UIAction { [weak self] _ in
                 guard let self else { return }
-                self.onCopy(self.displayedText, "已复制正文")
+                let copyText: String
+                if self.isPreviewTruncated {
+                    copyText = self.rawBody
+                } else if self.prettyMode, let fullPretty = self.fullPrettyJSONText {
+                    copyText = fullPretty
+                } else {
+                    copyText = self.rawBody
+                }
+                self.onCopy(copyText, "已复制正文")
             }, for: .touchUpInside)
             headerBar.addArrangedSubview(copyBtn)
         }
@@ -798,10 +955,17 @@ private final class BodyPreviewCardView: UIView {
 
         if rawBody.isEmpty {
             let empty = UILabel()
-            empty.text = byteCount > 0 ? "未捕获到正文" : "正文为空"
+            if bodyState == .evicted {
+                empty.text = "正文已因内存预算回收，请求/响应头已完整保留"
+            } else if bodyState == .decompressFailed {
+                empty.text = "正文解压失败，无法预览文本内容"
+            } else {
+                empty.text = byteCount > 0 ? "未捕获到正文" : "正文为空"
+            }
             empty.font = .preferredFont(forTextStyle: .subheadline)
             empty.textColor = .tertiaryLabel
             empty.textAlignment = .center
+            empty.numberOfLines = 0
             empty.translatesAutoresizingMaskIntoConstraints = false
             let wrap = UIView()
             wrap.addSubview(empty)
@@ -815,6 +979,13 @@ private final class BodyPreviewCardView: UIView {
         } else {
             contentStack.isLayoutMarginsRelativeArrangement = true
             contentStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12)
+
+            if isPreviewTruncated || isPrettyPreviewTruncated {
+                let bannerBytes = Int64(max(rawUTF8Count, fullPrettyJSONText?.utf8.count ?? 0))
+                let banner = makeLargeBodyBanner(totalBytes: bannerBytes)
+                largeBodyBanner = banner
+                contentStack.addArrangedSubview(banner)
+            }
 
             if Capture.isBinaryPreview(rawBody) {
                 let binLabel = UILabel()
@@ -873,6 +1044,53 @@ private final class BodyPreviewCardView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private static func utf8Prefix(_ text: String, maxBytes: Int) -> String {
+        let utf8 = text.utf8
+        guard utf8.count > maxBytes else { return text }
+        var cut = utf8.index(utf8.startIndex, offsetBy: maxBytes)
+        while cut > utf8.startIndex && (utf8[cut] & 0xC0) == 0x80 {
+            cut = utf8.index(before: cut)
+        }
+        if let aligned = String.Index(cut, within: text) {
+            return String(text[..<aligned])
+        }
+        return String(decoding: utf8[..<cut], as: UTF8.self)
+    }
+
+    private func makeLargeBodyBanner(totalBytes: Int64) -> UIView {
+        let banner = UIView()
+        banner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.10)
+        banner.layer.cornerRadius = 8
+        banner.layer.cornerCurve = .continuous
+
+        let iconConfig = UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        let icon = UIImageView(image: UIImage(systemName: "info.circle.fill", withConfiguration: iconConfig))
+        icon.tintColor = .systemOrange
+        icon.contentMode = .scaleAspectFit
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let label = UILabel()
+        label.text = "正文较大（约 \(Capture.formatBytes(totalBytes))），此处预览前 64 KB；复制或导出 HAR 包含完整已捕获内容"
+        label.font = .preferredFont(forTextStyle: .caption1)
+        label.textColor = .secondaryLabel
+        label.numberOfLines = 0
+
+        let stack = UIStackView(arrangedSubviews: [icon, label])
+        stack.axis = .horizontal
+        stack.alignment = .top
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        banner.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: banner.topAnchor, constant: 8),
+            stack.bottomAnchor.constraint(equalTo: banner.bottomAnchor, constant: -8),
+            stack.leadingAnchor.constraint(equalTo: banner.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: banner.trailingAnchor, constant: -10),
+        ])
+        return banner
+    }
+
     private func configureCodeTextView(_ tv: UITextView) {
         tv.isEditable = false
         tv.isSelectable = true
@@ -884,9 +1102,10 @@ private final class BodyPreviewCardView: UIView {
     private func refreshCodeDisplay() {
         prettyButton?.setTitle(prettyMode ? "美化" : "原始", for: .normal)
         wrapButton?.setTitle(wrapLines ? "换行" : "不换行", for: .normal)
+        largeBodyBanner?.isHidden = !(isPreviewTruncated || (prettyMode && isPrettyPreviewTruncated))
 
         let attributed: NSAttributedString
-        if prettyMode, let pretty = prettyJSONText {
+        if prettyMode, let pretty = prettyJSONPreviewText {
             attributed = JSONSyntaxHighlighter.highlight(pretty, fontSize: 12)
         } else {
             attributed = NSAttributedString(
@@ -898,9 +1117,14 @@ private final class BodyPreviewCardView: UIView {
             )
         }
 
-        wrappedTextView.attributedText = attributed
-        unwrappedTextView.attributedText = attributed
-        wrappedTextView.isHidden = !wrapLines
-        horizontalScroll.isHidden = wrapLines
+        if wrapLines {
+            wrappedTextView.attributedText = attributed
+            wrappedTextView.isHidden = false
+            horizontalScroll.isHidden = true
+        } else {
+            unwrappedTextView.attributedText = attributed
+            wrappedTextView.isHidden = true
+            horizontalScroll.isHidden = false
+        }
     }
 }

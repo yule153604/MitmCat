@@ -12,6 +12,7 @@ final class HistoryViewController: UIViewController {
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
     private let segmentedControl = UISegmentedControl(items: ["会话 (0)", "收藏 (0)"])
     private var moreBarItem: UIBarButtonItem?
+    private var lastMoreMenuState: (segment: Segment, sessionsEmpty: Bool, favoritesEmpty: Bool)?
     private lazy var toast = ToastPresenter(hostView: view)
     private var cancellables: Set<AnyCancellable> = []
 
@@ -70,7 +71,7 @@ final class HistoryViewController: UIViewController {
         ])
 
         store.objectWillChange
-            .receive(on: RunLoop.main)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshUI()
             }
@@ -82,13 +83,41 @@ final class HistoryViewController: UIViewController {
     private func refreshUI() {
         segmentedControl.setTitle("会话 (\(store.sessions.count))", forSegmentAt: 0)
         segmentedControl.setTitle("收藏 (\(store.favorites.count))", forSegmentAt: 1)
-        moreBarItem?.menu = makeMoreMenu()
+        updateMoreMenuIfNeeded()
         tableView.reloadData()
     }
 
     @objc private func segmentChanged() {
-        moreBarItem?.menu = makeMoreMenu()
+        updateMoreMenuIfNeeded()
         tableView.reloadData()
+    }
+
+    private func updateMoreMenuIfNeeded() {
+        let state = (selectedSegment, store.sessions.isEmpty, store.favorites.isEmpty)
+        if let last = lastMoreMenuState,
+           last.segment == state.0,
+           last.sessionsEmpty == state.1,
+           last.favoritesEmpty == state.2
+        {
+            return
+        }
+        lastMoreMenuState = state
+        moreBarItem?.menu = makeMoreMenu()
+    }
+
+    private func exportSessionAsHAR(sessionID: UUID) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let context = await self.store.makeExportContext(for: sessionID) else {
+                self.toast.show("该会话暂无可导出请求")
+                return
+            }
+            guard self.presentedViewController == nil else { return }
+            Haptics.selection()
+            let exportVC = HARExportViewController(context: context)
+            let nav = UINavigationController(rootViewController: exportVC)
+            self.present(nav, animated: true)
+        }
     }
 
     private func makeMoreMenu() -> UIMenu {
@@ -164,7 +193,7 @@ extension HistoryViewController: UITableViewDataSource, UITableViewDelegate {
         guard section == 1 else { return nil }
         switch selectedSegment {
         case .sessions:
-            return store.sessions.isEmpty ? nil : "向左滑动可删除会话。"
+            return store.sessions.isEmpty ? nil : "长按会话可导出 HAR，向左滑动可删除。"
         case .favorites:
             return store.favorites.isEmpty ? nil : "向左滑动可将请求移出收藏。"
         }
@@ -259,28 +288,56 @@ extension HistoryViewController: UITableViewDataSource, UITableViewDelegate {
         contextMenuConfigurationForRowAt indexPath: IndexPath,
         point: CGPoint
     ) -> UIContextMenuConfiguration? {
-        guard indexPath.section == 1,
-              selectedSegment == .favorites,
-              store.favorites.indices.contains(indexPath.row)
-        else { return nil }
+        guard indexPath.section == 1 else { return nil }
 
-        let item = store.favorites[indexPath.row]
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-            guard let self else { return nil }
-            let remove = UIAction(title: "取消收藏", attributes: .destructive) { _ in
-                self.store.removeFavorite(item)
+        switch selectedSegment {
+        case .sessions:
+            guard store.sessions.indices.contains(indexPath.row) else { return nil }
+            let session = store.sessions[indexPath.row]
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                guard let self else { return nil }
+                let exportAction = UIAction(
+                    title: "导出 HAR…",
+                    image: UIImage(systemName: "square.and.arrow.up")
+                ) { [weak self] _ in
+                    self?.exportSessionAsHAR(sessionID: session.id)
+                }
+                let deleteAction = UIAction(
+                    title: "删除会话",
+                    image: UIImage(systemName: "trash"),
+                    attributes: .destructive
+                ) { [weak self] _ in
+                    Task { @MainActor in
+                        await self?.store.deleteSession(session)
+                    }
+                }
+                return UIMenu(children: [exportAction, deleteAction])
             }
-            let copyURL = UIAction(title: "复制 URL") { _ in
-                self.toast.copy(item.capture.fullURL, label: "已复制 URL")
+
+        case .favorites:
+            guard store.favorites.indices.contains(indexPath.row) else { return nil }
+            let item = store.favorites[indexPath.row]
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                guard let self else { return nil }
+                let remove = UIAction(
+                    title: "取消收藏",
+                    image: UIImage(systemName: "star.slash"),
+                    attributes: .destructive
+                ) { _ in
+                    self.store.removeFavorite(item)
+                }
+                let copyURL = UIAction(title: "复制 URL") { _ in
+                    self.toast.copy(item.capture.fullURL, label: "已复制 URL")
+                }
+                let copyCURL = UIAction(title: "复制为 cURL") { _ in
+                    self.toast.copy(item.capture.cURLCommand, label: "已复制 cURL")
+                }
+                return UIMenu(children: [
+                    UIMenu(options: .displayInline, children: [remove]),
+                    copyURL,
+                    copyCURL,
+                ])
             }
-            let copyCURL = UIAction(title: "复制为 cURL") { _ in
-                self.toast.copy(item.capture.cURLCommand, label: "已复制 cURL")
-            }
-            return UIMenu(children: [
-                UIMenu(options: .displayInline, children: [remove]),
-                copyURL,
-                copyCURL,
-            ])
         }
     }
 }
@@ -296,19 +353,40 @@ final class SessionDetailViewController: UIViewController {
     private let searchController = UISearchController(searchResultsController: nil)
     private lazy var toast = ToastPresenter(hostView: view)
 
+    private var exportHARItem: UIBarButtonItem?
+    private var filterMenuItem: UIBarButtonItem?
+    private var lastRenderedExcludedCategories: Set<CaptureResourceCategory>?
+
+    private var loadedCaptures: [Capture] = []
+    private var isLoadingCaptures = false
+    private var hasCompletedInitialLoad = false
+
     private var searchText = ""
     private var selectedFilter: CaptureFilter = .all
+    private var excludedCategories: Set<CaptureResourceCategory> = []
+    private var cachedFilteredCaptures: [Capture] = []
+    private var cachedFilterCounts: [CaptureFilter: Int] = [:]
+    private var cachedTotalBytes: Int64 = 0
     private var cancellables: Set<AnyCancellable> = []
 
     private var session: CaptureSession? {
         store.sessions.first { $0.id == sessionID }
     }
 
-    private var filteredCaptures: [Capture] {
-        guard let session else { return [] }
-        return session.captures.filter { capture in
-            selectedFilter.matches(capture) && capture.matches(query: searchText)
-        }
+    private var currentFilterCriteria: CaptureFilterCriteria {
+        CaptureFilterCriteria(
+            quickFilter: selectedFilter,
+            searchText: searchText,
+            excludedCategories: excludedCategories
+        )
+    }
+
+    private var isFiltered: Bool {
+        currentFilterCriteria.hasActiveFilters
+    }
+
+    private var activeExclusionSummary: String? {
+        CaptureFilterCriteria.exclusionSummary(for: excludedCategories)
     }
 
     init(sessionID: UUID, store: CaptureStore) {
@@ -335,7 +413,24 @@ final class SessionDetailViewController: UIViewController {
         )
         deleteItem.tintColor = .systemRed
         deleteItem.accessibilityLabel = "删除会话"
-        navigationItem.rightBarButtonItem = deleteItem
+
+        let exportItem = UIBarButtonItem(
+            image: UIImage(systemName: "square.and.arrow.up"),
+            style: .plain,
+            target: self,
+            action: #selector(openHARExport)
+        )
+        exportItem.accessibilityLabel = "导出 HAR"
+        exportHARItem = exportItem
+
+        let filterItem = UIBarButtonItem(
+            image: UIImage(systemName: "line.3.horizontal.decrease.circle"),
+            menu: nil
+        )
+        filterItem.accessibilityLabel = "按资源类型过滤"
+        filterMenuItem = filterItem
+
+        navigationItem.rightBarButtonItems = [deleteItem, exportItem, filterItem]
 
         searchController.searchResultsUpdater = self
         searchController.obscuresBackgroundDuringPresentation = false
@@ -352,6 +447,7 @@ final class SessionDetailViewController: UIViewController {
         tableView.register(FilterChipsCell.self, forCellReuseIdentifier: FilterChipsCell.reuseIdentifier)
         tableView.register(CaptureTableViewCell.self, forCellReuseIdentifier: CaptureTableViewCell.reuseIdentifier)
         tableView.register(EmptyStateCell.self, forCellReuseIdentifier: EmptyStateCell.reuseIdentifier)
+        tableView.register(LoadingStateCell.self, forCellReuseIdentifier: LoadingStateCell.reuseIdentifier)
 
         view.addSubview(tableView)
         let tableLeading = tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor)
@@ -368,12 +464,237 @@ final class SessionDetailViewController: UIViewController {
             tableView.widthAnchor.constraint(lessThanOrEqualToConstant: 760),
         ])
 
+        if let currentSession = session, currentSession.isCapturesLoaded, !currentSession.captures.isEmpty {
+            loadedCaptures = currentSession.captures
+            hasCompletedInitialLoad = true
+            rebuildFilterCache()
+        } else if session != nil {
+            loadSessionCaptures()
+        }
+        updateNavigationBarState()
+
         store.objectWillChange
-            .receive(on: RunLoop.main)
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.tableView.reloadData()
+                self?.handleStoreDidChange()
             }
             .store(in: &cancellables)
+    }
+
+    private func loadSessionCaptures() {
+        guard !isLoadingCaptures else { return }
+        isLoadingCaptures = true
+        updateNavigationBarState()
+        tableView.reloadData()
+
+        let targetSessionID = sessionID
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let items = await self.store.loadCaptures(for: targetSessionID)
+            self.isLoadingCaptures = false
+            self.hasCompletedInitialLoad = true
+            if targetSessionID == self.store.activeSessionID {
+                let live = self.session?.isCapturesLoaded == true ? (self.session?.captures ?? self.store.captures) : self.store.captures
+                self.loadedCaptures = live.count >= items.count ? live : items
+            } else {
+                self.loadedCaptures = items
+            }
+            self.rebuildFilterCache()
+            self.updateNavigationBarState()
+            self.tableView.reloadData()
+        }
+    }
+
+    private func handleStoreDidChange() {
+        guard let currentSession = session else {
+            loadedCaptures = []
+            rebuildFilterCache()
+            updateNavigationBarState()
+            tableView.reloadData()
+            return
+        }
+
+        title = currentSession.formattedCompactDateTime
+
+        if currentSession.id == store.activeSessionID {
+            let liveCaptures = currentSession.isCapturesLoaded ? currentSession.captures : store.captures
+            if capturesChanged(from: loadedCaptures, to: liveCaptures) {
+                loadedCaptures = liveCaptures
+                hasCompletedInitialLoad = true
+                isLoadingCaptures = false
+                rebuildFilterCache()
+            }
+        } else if currentSession.isCapturesLoaded, !hasCompletedInitialLoad, !isLoadingCaptures {
+            loadedCaptures = currentSession.captures
+            hasCompletedInitialLoad = true
+            rebuildFilterCache()
+        }
+
+        updateNavigationBarState()
+        tableView.reloadData()
+    }
+
+    private func capturesChanged(from old: [Capture], to new: [Capture]) -> Bool {
+        old.count != new.count
+            || old.first?.id != new.first?.id
+            || old.last?.id != new.last?.id
+    }
+
+    private func rebuildFilterCache() {
+        var counts: [CaptureFilter: Int] = [:]
+        for filter in CaptureFilter.allCases {
+            counts[filter] = 0
+        }
+
+        var filtered: [Capture] = []
+        filtered.reserveCapacity(loadedCaptures.count)
+        var totalBytes: Int64 = 0
+
+        let hasExclusions = !excludedCategories.isEmpty
+        let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasQuery = !trimmedQuery.isEmpty
+
+        for capture in loadedCaptures {
+            totalBytes += capture.reqSize + capture.respSize
+            if hasExclusions && excludedCategories.contains(capture.resourceCategory) {
+                continue
+            }
+            for filter in CaptureFilter.allCases where filter.matches(capture) {
+                counts[filter, default: 0] += 1
+            }
+            if selectedFilter.matches(capture) && (!hasQuery || capture.matches(query: trimmedQuery)) {
+                filtered.append(capture)
+            }
+        }
+
+        cachedTotalBytes = totalBytes
+        cachedFilterCounts = counts
+        cachedFilteredCaptures = filtered
+    }
+
+    private func updateNavigationBarState() {
+        exportHARItem?.isEnabled = !isLoadingCaptures && !loadedCaptures.isEmpty
+        updateFilterMenuIfNeeded()
+    }
+
+    private func updateFilterMenuIfNeeded() {
+        guard lastRenderedExcludedCategories != excludedCategories else { return }
+        lastRenderedExcludedCategories = excludedCategories
+
+        let hasExclusions = !excludedCategories.isEmpty
+        filterMenuItem?.image = UIImage(
+            systemName: hasExclusions
+                ? "line.3.horizontal.decrease.circle.fill"
+                : "line.3.horizontal.decrease.circle"
+        )
+        filterMenuItem?.tintColor = hasExclusions ? .systemOrange : nil
+        filterMenuItem?.accessibilityLabel = hasExclusions ? "按资源类型过滤（已启用）" : "按资源类型过滤"
+        filterMenuItem?.menu = makeExclusionMenu()
+    }
+
+    private func makeExclusionMenu() -> UIMenu {
+        let excluded = excludedCategories
+        let presetActions: [UIAction] = [
+            UIAction(
+                title: "隐藏静态资源（去图片/媒体/字体/CSS/JS）",
+                image: UIImage(systemName: "sparkles"),
+                identifier: UIAction.Identifier(rawValue: "mitmcat.session.preset.apiOnly"),
+                state: excluded == ResourceExclusionPreset.apiOnly.excludedCategories ? .on : .off
+            ) { [weak self] _ in
+                self?.applyExclusionPreset(.apiOnly)
+            },
+            UIAction(
+                title: "隐藏图片与音视频",
+                image: UIImage(systemName: "photo.on.rectangle.angled"),
+                identifier: UIAction.Identifier(rawValue: "mitmcat.session.preset.excludeImagesAndMedia"),
+                state: excluded == ResourceExclusionPreset.excludeImagesAndMedia.excludedCategories ? .on : .off
+            ) { [weak self] _ in
+                self?.applyExclusionPreset(.excludeImagesAndMedia)
+            },
+            UIAction(
+                title: "清除排除规则",
+                image: UIImage(systemName: "arrow.counterclockwise"),
+                identifier: UIAction.Identifier(rawValue: "mitmcat.session.preset.none"),
+                attributes: excluded.isEmpty ? [.disabled] : []
+            ) { [weak self] _ in
+                self?.applyExclusionPreset(.none)
+            },
+        ]
+
+        let categoryActions: [UIAction] = CaptureResourceCategory.excludableOrder.map { category in
+            UIAction(
+                title: category.title,
+                image: UIImage(systemName: category.symbolName),
+                identifier: UIAction.Identifier(rawValue: "mitmcat.session.exclude.\(category.rawValue)"),
+                attributes: [.keepsMenuPresented],
+                state: excluded.contains(category) ? .on : .off
+            ) { [weak self] _ in
+                self?.toggleExcludedCategory(category)
+            }
+        }
+
+        return UIMenu(
+            title: "资源类型过滤",
+            identifier: UIMenu.Identifier(rawValue: "mitmcat.session.filterMenu"),
+            children: [
+                UIMenu(
+                    title: "快捷预设",
+                    identifier: UIMenu.Identifier(rawValue: "mitmcat.session.filterMenu.presets"),
+                    options: .displayInline,
+                    children: presetActions
+                ),
+                UIMenu(
+                    title: "隐藏指定资源类型",
+                    identifier: UIMenu.Identifier(rawValue: "mitmcat.session.filterMenu.categories"),
+                    options: .displayInline,
+                    children: categoryActions
+                ),
+            ]
+        )
+    }
+
+    private func toggleExcludedCategory(_ category: CaptureResourceCategory) {
+        Haptics.selection()
+        if excludedCategories.contains(category) {
+            excludedCategories.remove(category)
+        } else {
+            excludedCategories.insert(category)
+        }
+        rebuildFilterCache()
+        updateFilterMenuIfNeeded()
+        tableView.reloadData()
+    }
+
+    private func applyExclusionPreset(_ preset: ResourceExclusionPreset) {
+        Haptics.selection()
+        excludedCategories = preset.excludedCategories
+        rebuildFilterCache()
+        updateFilterMenuIfNeeded()
+        tableView.reloadData()
+    }
+
+    @objc private func openHARExport() {
+        guard !loadedCaptures.isEmpty else {
+            toast.show("该会话暂无可导出请求")
+            return
+        }
+        let criteria = CaptureFilterCriteria(
+            quickFilter: selectedFilter,
+            searchText: searchText,
+            excludedCategories: excludedCategories
+        )
+        let currentSession = session
+        let context = HARExportContext(
+            title: currentSession?.formattedCompactDateTime ?? title ?? "会话",
+            sessionStartedAt: currentSession?.startedAt ?? loadedCaptures.last?.startedDate ?? Date(),
+            allCaptures: loadedCaptures,
+            baseFilterCriteria: criteria,
+            droppedInExtensionCount: currentSession?.droppedCount ?? 0
+        )
+        Haptics.selection()
+        let exportVC = HARExportViewController(context: context)
+        let nav = UINavigationController(rootViewController: exportVC)
+        present(nav, animated: true)
     }
 
     @objc private func confirmDeleteSession(_ sender: UIBarButtonItem) {
@@ -393,7 +714,10 @@ final class SessionDetailViewController: UIViewController {
 
 extension SessionDetailViewController: UISearchResultsUpdating {
     func updateSearchResults(for searchController: UISearchController) {
-        searchText = searchController.searchBar.text ?? ""
+        let newText = searchController.searchBar.text ?? ""
+        guard searchText != newText else { return }
+        searchText = newText
+        rebuildFilterCache()
         tableView.reloadData()
     }
 }
@@ -405,14 +729,17 @@ extension SessionDetailViewController: UITableViewDataSource, UITableViewDelegat
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         if section == 0 {
-            return (session?.captures.isEmpty ?? true) ? 0 : 1
+            return (isLoadingCaptures || loadedCaptures.isEmpty) ? 0 : 1
         }
-        return max(1, filteredCaptures.count)
+        if isLoadingCaptures {
+            return 1
+        }
+        return max(1, cachedFilteredCaptures.count)
     }
 
     func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
         if section == 0 {
-            return (session?.captures.isEmpty ?? true) ? 0.01 : 8
+            return (isLoadingCaptures || loadedCaptures.isEmpty) ? 0.01 : 8
         }
         return UITableView.automaticDimension
     }
@@ -428,13 +755,44 @@ extension SessionDetailViewController: UITableViewDataSource, UITableViewDelegat
         left.text = "流量"
         left.font = .preferredFont(forTextStyle: .footnote)
         left.textColor = .secondaryLabel
+        left.setContentCompressionResistancePriority(.required, for: .horizontal)
         left.translatesAutoresizingMaskIntoConstraints = false
 
         let right = UILabel()
-        right.text = "\(filteredCaptures.count) · \(Capture.formatBytes(session.totalBytes))"
         right.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         right.textColor = .secondaryLabel
+        right.textAlignment = .right
+        right.lineBreakMode = .byTruncatingMiddle
         right.translatesAutoresizingMaskIntoConstraints = false
+
+        if isLoadingCaptures {
+            right.text = "加载中…"
+        } else if let summary = activeExclusionSummary {
+            if loadedCaptures.isEmpty {
+                right.text = summary
+                right.textColor = .systemOrange
+            } else {
+                let text = NSMutableAttributedString(
+                    string: summary,
+                    attributes: [
+                        .font: UIFont.systemFont(ofSize: 11, weight: .medium),
+                        .foregroundColor: UIColor.systemOrange,
+                    ]
+                )
+                text.append(NSAttributedString(
+                    string: " · \(cachedFilteredCaptures.count) / \(loadedCaptures.count)",
+                    attributes: [
+                        .font: UIFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+                        .foregroundColor: UIColor.secondaryLabel,
+                    ]
+                ))
+                right.attributedText = text
+            }
+        } else if isFiltered {
+            right.text = "\(cachedFilteredCaptures.count) / \(loadedCaptures.count)"
+        } else {
+            right.text = "\(loadedCaptures.count) · \(Capture.formatBytes(cachedTotalBytes))"
+        }
 
         container.addSubview(left)
         container.addSubview(right)
@@ -442,6 +800,7 @@ extension SessionDetailViewController: UITableViewDataSource, UITableViewDelegat
             left.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
             left.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
             left.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
+            right.leadingAnchor.constraint(greaterThanOrEqualTo: left.trailingAnchor, constant: 8),
             right.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
             right.centerYAnchor.constraint(equalTo: left.centerYAnchor),
         ])
@@ -451,46 +810,56 @@ extension SessionDetailViewController: UITableViewDataSource, UITableViewDelegat
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         if indexPath.section == 0 {
             let cell = tableView.dequeueReusableCell(withIdentifier: FilterChipsCell.reuseIdentifier, for: indexPath) as! FilterChipsCell
-            let all = session?.captures ?? []
-            var counts: [CaptureFilter: Int] = [:]
-            for filter in CaptureFilter.allCases {
-                counts[filter] = filter == .all ? all.count : all.reduce(0) { $0 + (filter.matches($1) ? 1 : 0) }
-            }
-            cell.configure(selected: selectedFilter, counts: counts)
+            cell.configure(selected: selectedFilter, counts: cachedFilterCounts)
             cell.onSelect = { [weak self] filter in
-                self?.selectedFilter = filter
-                self?.tableView.reloadData()
+                guard let self, self.selectedFilter != filter else { return }
+                self.selectedFilter = filter
+                self.rebuildFilterCache()
+                self.tableView.reloadData()
             }
             return cell
         }
 
-        if filteredCaptures.isEmpty {
+        if isLoadingCaptures {
+            let cell = tableView.dequeueReusableCell(withIdentifier: LoadingStateCell.reuseIdentifier, for: indexPath) as! LoadingStateCell
+            cell.configure(message: "正在加载会话记录…")
+            return cell
+        }
+
+        if cachedFilteredCaptures.isEmpty {
             let cell = tableView.dequeueReusableCell(withIdentifier: EmptyStateCell.reuseIdentifier, for: indexPath) as! EmptyStateCell
-            let isEmptySession = session?.captures.isEmpty ?? true
+            let isEmptySession = loadedCaptures.isEmpty
             cell.configure(
                 title: isEmptySession ? "没有请求" : "没有匹配的请求",
                 message: isEmptySession ? "本次会话没有记录到请求。" : "换个关键词或筛选条件试试。",
-                showReset: !isEmptySession
+                showReset: !isEmptySession || !excludedCategories.isEmpty
             )
             cell.onResetFilters = { [weak self] in
-                self?.searchText = ""
-                self?.searchController.searchBar.text = ""
-                self?.selectedFilter = .all
-                self?.tableView.reloadData()
+                guard let self else { return }
+                self.searchText = ""
+                self.searchController.searchBar.text = ""
+                self.selectedFilter = .all
+                self.excludedCategories = []
+                self.rebuildFilterCache()
+                self.updateFilterMenuIfNeeded()
+                self.tableView.reloadData()
             }
             return cell
         }
 
         let cell = tableView.dequeueReusableCell(withIdentifier: CaptureTableViewCell.reuseIdentifier, for: indexPath) as! CaptureTableViewCell
-        let capture = filteredCaptures[indexPath.row]
+        let capture = cachedFilteredCaptures[indexPath.row]
         cell.configure(with: capture, isFavorite: store.isFavorite(capture))
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        guard indexPath.section == 1, filteredCaptures.indices.contains(indexPath.row) else { return }
-        let detail = CaptureDetailViewController(capture: filteredCaptures[indexPath.row], store: store)
+        guard indexPath.section == 1,
+              !isLoadingCaptures,
+              cachedFilteredCaptures.indices.contains(indexPath.row)
+        else { return }
+        let detail = CaptureDetailViewController(capture: cachedFilteredCaptures[indexPath.row], store: store)
         navigationController?.pushViewController(detail, animated: true)
     }
 
@@ -498,8 +867,11 @@ extension SessionDetailViewController: UITableViewDataSource, UITableViewDelegat
         _ tableView: UITableView,
         trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath
     ) -> UISwipeActionsConfiguration? {
-        guard indexPath.section == 1, filteredCaptures.indices.contains(indexPath.row) else { return nil }
-        let capture = filteredCaptures[indexPath.row]
+        guard indexPath.section == 1,
+              !isLoadingCaptures,
+              cachedFilteredCaptures.indices.contains(indexPath.row)
+        else { return nil }
+        let capture = cachedFilteredCaptures[indexPath.row]
         let isFav = store.isFavorite(capture)
         let action = UIContextualAction(style: .normal, title: isFav ? "取消收藏" : "收藏") { [weak self] _, _, completion in
             guard let self else {
@@ -520,31 +892,85 @@ extension SessionDetailViewController: UITableViewDataSource, UITableViewDelegat
         contextMenuConfigurationForRowAt indexPath: IndexPath,
         point: CGPoint
     ) -> UIContextMenuConfiguration? {
-        guard indexPath.section == 1, filteredCaptures.indices.contains(indexPath.row) else { return nil }
-        let capture = filteredCaptures[indexPath.row]
+        guard indexPath.section == 1,
+              !isLoadingCaptures,
+              cachedFilteredCaptures.indices.contains(indexPath.row)
+        else { return nil }
+        let capture = cachedFilteredCaptures[indexPath.row]
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             guard let self else { return nil }
             let isFav = self.store.isFavorite(capture)
-            let favAction = UIAction(title: isFav ? "取消收藏" : "加入收藏") { _ in
+            let favAction = UIAction(
+                title: isFav ? "取消收藏" : "加入收藏",
+                image: UIImage(systemName: isFav ? "star.slash" : "star")
+            ) { _ in
                 let added = self.store.toggleFavorite(capture)
                 self.toast.show(added ? "已加入收藏" : "已取消收藏")
             }
-            let copyURL = UIAction(title: "复制 URL") { _ in
-                self.toast.copy(capture.fullURL, label: "已复制 URL")
-            }
-            let copyCURL = UIAction(title: "复制为 cURL") { _ in
-                self.toast.copy(capture.cURLCommand, label: "已复制 cURL")
+            var copyActions: [UIAction] = [
+                UIAction(title: "复制 URL") { _ in
+                    self.toast.copy(capture.fullURL, label: "已复制 URL")
+                },
+                UIAction(title: "复制为 cURL") { _ in
+                    self.toast.copy(capture.cURLCommand, label: "已复制 cURL")
+                },
+            ]
+            let respBody = capture.displayRespBody
+            if !respBody.isEmpty {
+                copyActions.append(UIAction(title: "复制响应体") { _ in
+                    self.toast.copy(respBody, label: "已复制响应体")
+                })
             }
             return UIMenu(children: [
                 UIMenu(options: .displayInline, children: [favAction]),
-                copyURL,
-                copyCURL,
+                UIMenu(options: .displayInline, children: copyActions),
             ])
         }
     }
 }
 
 // MARK: - Helper Cells
+
+private final class LoadingStateCell: UITableViewCell {
+    static let reuseIdentifier = "LoadingStateCell"
+
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let label = UILabel()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+
+        label.font = .preferredFont(forTextStyle: .subheadline)
+        label.textColor = .secondaryLabel
+        label.textAlignment = .center
+
+        let stack = UIStackView(arrangedSubviews: [spinner, label])
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        contentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 48),
+            stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -48),
+            stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(message: String) {
+        label.text = message
+        spinner.startAnimating()
+    }
+}
 
 private final class SegmentedControlCell: UITableViewCell {
     static let reuseIdentifier = "SegmentedControlCell"

@@ -16,6 +16,11 @@ final class MainViewController: UIViewController {
     private let refreshControl = UIRefreshControl()
     private lazy var toast = ToastPresenter(hostView: view)
 
+    private var exportHARItem: UIBarButtonItem?
+    private var filterMenuItem: UIBarButtonItem?
+    private var lastRenderedExcludedCategories: Set<CaptureResourceCategory>?
+    private var displayedCaptures: [Capture] = []
+
     private var cancellables: Set<AnyCancellable> = []
     private var foregroundObserver: NSObjectProtocol?
     private var reloadScheduled = false
@@ -44,7 +49,24 @@ final class MainViewController: UIViewController {
             action: #selector(openHistory)
         )
         historyItem.accessibilityLabel = "历史与收藏"
-        navigationItem.rightBarButtonItem = historyItem
+
+        let exportItem = UIBarButtonItem(
+            image: UIImage(systemName: "square.and.arrow.up"),
+            style: .plain,
+            target: self,
+            action: #selector(openHARExport)
+        )
+        exportItem.accessibilityLabel = "导出 HAR"
+        exportHARItem = exportItem
+
+        let filterItem = UIBarButtonItem(
+            image: UIImage(systemName: "line.3.horizontal.decrease.circle"),
+            menu: nil
+        )
+        filterItem.accessibilityLabel = "按资源类型过滤"
+        filterMenuItem = filterItem
+
+        navigationItem.rightBarButtonItems = [historyItem, exportItem, filterItem]
 
         searchController.searchResultsUpdater = self
         searchController.obscuresBackgroundDuringPresentation = false
@@ -84,6 +106,9 @@ final class MainViewController: UIViewController {
             tableView.widthAnchor.constraint(lessThanOrEqualToConstant: 760),
         ])
 
+        displayedCaptures = store.filteredCaptures
+        updateNavigationBarState()
+
         store.objectWillChange
             .sink { [weak self] _ in
                 self?.scheduleReload()
@@ -99,12 +124,20 @@ final class MainViewController: UIViewController {
                 await self?.store.refreshCaptures()
             }
         }
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
     }
 
     deinit {
         if let foregroundObserver {
             NotificationCenter.default.removeObserver(foregroundObserver)
         }
+        NotificationCenter.default.removeObserver(self, name: UIApplication.didEnterBackgroundNotification, object: nil)
     }
 
     private func scheduleReload() {
@@ -113,8 +146,107 @@ final class MainViewController: UIViewController {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.reloadScheduled = false
-            self.tableView.reloadData()
+            self.reloadDataFromStore()
         }
+    }
+
+    private func reloadDataFromStore() {
+        displayedCaptures = store.filteredCaptures
+        updateNavigationBarState()
+        tableView.reloadData()
+    }
+
+    private func updateNavigationBarState() {
+        exportHARItem?.isEnabled = !store.captures.isEmpty
+        updateFilterMenuIfNeeded()
+    }
+
+    private func updateFilterMenuIfNeeded() {
+        let excluded = store.excludedCategories
+        guard lastRenderedExcludedCategories != excluded else { return }
+        lastRenderedExcludedCategories = excluded
+
+        let hasExclusions = !excluded.isEmpty
+        filterMenuItem?.image = UIImage(
+            systemName: hasExclusions
+                ? "line.3.horizontal.decrease.circle.fill"
+                : "line.3.horizontal.decrease.circle"
+        )
+        filterMenuItem?.tintColor = hasExclusions ? .systemOrange : nil
+        filterMenuItem?.accessibilityLabel = hasExclusions ? "按资源类型过滤（已启用）" : "按资源类型过滤"
+        filterMenuItem?.menu = makeExclusionMenu(excluded: excluded)
+    }
+
+    private func makeExclusionMenu(excluded: Set<CaptureResourceCategory>) -> UIMenu {
+        let presetActions: [UIAction] = [
+            UIAction(
+                title: "隐藏静态资源（去图片/媒体/字体/CSS/JS）",
+                image: UIImage(systemName: "sparkles"),
+                identifier: UIAction.Identifier(rawValue: "mitmcat.main.preset.apiOnly"),
+                state: excluded == ResourceExclusionPreset.apiOnly.excludedCategories ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.store.applyExclusionPreset(.apiOnly)
+                self.updateFilterMenuIfNeeded()
+            },
+            UIAction(
+                title: "隐藏图片与音视频",
+                image: UIImage(systemName: "photo.on.rectangle.angled"),
+                identifier: UIAction.Identifier(rawValue: "mitmcat.main.preset.excludeImagesAndMedia"),
+                state: excluded == ResourceExclusionPreset.excludeImagesAndMedia.excludedCategories ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.store.applyExclusionPreset(.excludeImagesAndMedia)
+                self.updateFilterMenuIfNeeded()
+            },
+            UIAction(
+                title: "清除排除规则",
+                image: UIImage(systemName: "arrow.counterclockwise"),
+                identifier: UIAction.Identifier(rawValue: "mitmcat.main.preset.none"),
+                attributes: excluded.isEmpty ? [.disabled] : []
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.store.applyExclusionPreset(.none)
+                self.updateFilterMenuIfNeeded()
+            },
+        ]
+
+        let categoryActions: [UIAction] = CaptureResourceCategory.excludableOrder.map { category in
+            UIAction(
+                title: category.title,
+                image: UIImage(systemName: category.symbolName),
+                identifier: UIAction.Identifier(rawValue: "mitmcat.main.exclude.\(category.rawValue)"),
+                attributes: [.keepsMenuPresented],
+                state: excluded.contains(category) ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.store.toggleExcludedCategory(category)
+                self.updateFilterMenuIfNeeded()
+            }
+        }
+
+        return UIMenu(
+            title: "资源类型过滤",
+            identifier: UIMenu.Identifier(rawValue: "mitmcat.main.filterMenu"),
+            children: [
+                UIMenu(
+                    title: "快捷预设",
+                    identifier: UIMenu.Identifier(rawValue: "mitmcat.main.filterMenu.presets"),
+                    options: .displayInline,
+                    children: presetActions
+                ),
+                UIMenu(
+                    title: "隐藏指定资源类型",
+                    identifier: UIMenu.Identifier(rawValue: "mitmcat.main.filterMenu.categories"),
+                    options: .displayInline,
+                    children: categoryActions
+                ),
+            ]
+        )
+    }
+
+    @objc private func handleDidEnterBackground() {
+        store.flushPendingPersistence()
     }
 
     @objc private func openLogs() {
@@ -126,6 +258,17 @@ final class MainViewController: UIViewController {
     @objc private func openHistory() {
         let vc = HistoryViewController(store: store)
         navigationController?.pushViewController(vc, animated: true)
+    }
+
+    @objc private func openHARExport() {
+        guard let context = store.makeCurrentSessionExportContext() else {
+            toast.show("当前没有可导出的请求")
+            return
+        }
+        Haptics.selection()
+        let exportVC = HARExportViewController(context: context)
+        let nav = UINavigationController(rootViewController: exportVC)
+        present(nav, animated: true)
     }
 
     @objc private func handlePullToRefresh() {
@@ -182,7 +325,7 @@ extension MainViewController: UITableViewDataSource, UITableViewDelegate {
         case .filters:
             return store.captures.isEmpty ? 0 : 1
         case .traffic:
-            return max(1, store.filteredCaptures.count)
+            return max(1, displayedCaptures.count)
         }
     }
 
@@ -196,21 +339,48 @@ extension MainViewController: UITableViewDataSource, UITableViewDelegate {
 
     func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
         guard section == Section.traffic.rawValue else { return nil }
-        guard !store.captures.isEmpty || store.isEffectivelyConnected else { return nil }
+        guard !store.captures.isEmpty || store.isEffectivelyConnected || store.activeExclusionSummary != nil else { return nil }
+
+        exportHARItem?.isEnabled = !store.captures.isEmpty
 
         let container = UIView()
         let left = UILabel()
         left.text = "流量"
         left.font = .preferredFont(forTextStyle: .footnote)
         left.textColor = .secondaryLabel
+        left.setContentCompressionResistancePriority(.required, for: .horizontal)
         left.translatesAutoresizingMaskIntoConstraints = false
 
         let right = UILabel()
         right.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         right.textColor = .secondaryLabel
+        right.textAlignment = .right
+        right.lineBreakMode = .byTruncatingMiddle
         right.translatesAutoresizingMaskIntoConstraints = false
-        if store.isFiltered {
-            right.text = "\(store.filteredCaptures.count) / \(store.captures.count)"
+
+        if let summary = store.activeExclusionSummary {
+            if store.captures.isEmpty {
+                right.text = summary
+                right.textColor = .systemOrange
+            } else {
+                let text = NSMutableAttributedString(
+                    string: summary,
+                    attributes: [
+                        .font: UIFont.systemFont(ofSize: 11, weight: .medium),
+                        .foregroundColor: UIColor.systemOrange,
+                    ]
+                )
+                text.append(NSAttributedString(
+                    string: " · \(displayedCaptures.count) / \(store.captures.count)",
+                    attributes: [
+                        .font: UIFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+                        .foregroundColor: UIColor.secondaryLabel,
+                    ]
+                ))
+                right.attributedText = text
+            }
+        } else if store.isFiltered {
+            right.text = "\(displayedCaptures.count) / \(store.captures.count)"
         } else if !store.captures.isEmpty {
             right.text = "\(store.captures.count) · \(Capture.formatBytes(store.totalBytes))"
         }
@@ -222,6 +392,7 @@ extension MainViewController: UITableViewDataSource, UITableViewDelegate {
             left.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
             left.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
 
+            right.leadingAnchor.constraint(greaterThanOrEqualTo: left.trailingAnchor, constant: 8),
             right.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
             right.centerYAnchor.constraint(equalTo: left.centerYAnchor),
         ])
@@ -236,7 +407,9 @@ extension MainViewController: UITableViewDataSource, UITableViewDelegate {
         case .filters:
             return store.captures.isEmpty ? 0.01 : 4
         case .traffic:
-            return (!store.captures.isEmpty || store.isEffectivelyConnected) ? UITableView.automaticDimension : 0.01
+            return (!store.captures.isEmpty || store.isEffectivelyConnected || store.activeExclusionSummary != nil)
+                ? UITableView.automaticDimension
+                : 0.01
         }
     }
 
@@ -293,7 +466,7 @@ extension MainViewController: UITableViewDataSource, UITableViewDelegate {
             return cell
 
         case .traffic:
-            if store.filteredCaptures.isEmpty {
+            if displayedCaptures.isEmpty {
                 let cell = tableView.dequeueReusableCell(withIdentifier: EmptyStateCell.reuseIdentifier, for: indexPath) as! EmptyStateCell
                 if store.isFiltered {
                     cell.configure(
@@ -323,7 +496,7 @@ extension MainViewController: UITableViewDataSource, UITableViewDelegate {
             }
 
             let cell = tableView.dequeueReusableCell(withIdentifier: CaptureTableViewCell.reuseIdentifier, for: indexPath) as! CaptureTableViewCell
-            let capture = store.filteredCaptures[indexPath.row]
+            let capture = displayedCaptures[indexPath.row]
             cell.configure(with: capture, isFavorite: store.isFavorite(capture))
             return cell
         }
@@ -332,10 +505,10 @@ extension MainViewController: UITableViewDataSource, UITableViewDelegate {
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         guard indexPath.section == Section.traffic.rawValue,
-              !store.filteredCaptures.isEmpty,
-              store.filteredCaptures.indices.contains(indexPath.row)
+              !displayedCaptures.isEmpty,
+              displayedCaptures.indices.contains(indexPath.row)
         else { return }
-        let capture = store.filteredCaptures[indexPath.row]
+        let capture = displayedCaptures[indexPath.row]
         let detail = CaptureDetailViewController(capture: capture, store: store)
         navigationController?.pushViewController(detail, animated: true)
     }
@@ -345,11 +518,11 @@ extension MainViewController: UITableViewDataSource, UITableViewDelegate {
         trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath
     ) -> UISwipeActionsConfiguration? {
         guard indexPath.section == Section.traffic.rawValue,
-              !store.filteredCaptures.isEmpty,
-              store.filteredCaptures.indices.contains(indexPath.row)
+              !displayedCaptures.isEmpty,
+              displayedCaptures.indices.contains(indexPath.row)
         else { return nil }
 
-        let capture = store.filteredCaptures[indexPath.row]
+        let capture = displayedCaptures[indexPath.row]
         let isFav = store.isFavorite(capture)
         let action = UIContextualAction(style: .normal, title: isFav ? "取消收藏" : "收藏") { [weak self] _, _, completion in
             guard let self else {
@@ -371,11 +544,11 @@ extension MainViewController: UITableViewDataSource, UITableViewDelegate {
         point: CGPoint
     ) -> UIContextMenuConfiguration? {
         guard indexPath.section == Section.traffic.rawValue,
-              !store.filteredCaptures.isEmpty,
-              store.filteredCaptures.indices.contains(indexPath.row)
+              !displayedCaptures.isEmpty,
+              displayedCaptures.indices.contains(indexPath.row)
         else { return nil }
 
-        let capture = store.filteredCaptures[indexPath.row]
+        let capture = displayedCaptures[indexPath.row]
         let cell = tableView.cellForRow(at: indexPath)
 
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
@@ -397,9 +570,10 @@ extension MainViewController: UITableViewDataSource, UITableViewDelegate {
                     self.toast.copy(capture.cURLCommand, label: "已复制 cURL")
                 },
             ]
-            if !capture.respPreview.isEmpty {
+            let respBody = capture.displayRespBody
+            if !respBody.isEmpty {
                 copyActions.append(UIAction(title: "复制响应体") { _ in
-                    self.toast.copy(capture.respPreview, label: "已复制响应体")
+                    self.toast.copy(respBody, label: "已复制响应体")
                 })
             }
 
