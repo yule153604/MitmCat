@@ -3,34 +3,6 @@ import Foundation
 import NetworkExtension
 import UIKit
 
-enum CaptureFilter: String, CaseIterable, Identifiable {
-    case all = "全部"
-    case errors = "错误"
-    case json = "JSON"
-    case https = "HTTPS"
-    case get = "GET"
-    case post = "POST"
-
-    var id: String { rawValue }
-
-    func matches(_ capture: Capture) -> Bool {
-        switch self {
-        case .all:
-            return true
-        case .errors:
-            return capture.hasError
-        case .json:
-            return capture.isJSONResponse || capture.isJSONRequest
-        case .https:
-            return capture.isHTTPS
-        case .get:
-            return capture.method.uppercased() == "GET"
-        case .post:
-            return capture.method.uppercased() == "POST"
-        }
-    }
-}
-
 @MainActor
 final class CaptureStore: ObservableObject {
     let tunnel = TunnelManager()
@@ -39,9 +11,11 @@ final class CaptureStore: ObservableObject {
     @Published private(set) var sessions: [CaptureSession] = []
     @Published private(set) var favorites: [FavoriteCapture] = []
     @Published private(set) var activeSessionID: UUID?
+    @Published private(set) var activeSessionDroppedCount: Int64 = 0
 
     @Published var searchText: String = ""
     @Published var selectedFilter: CaptureFilter = .all
+    @Published var excludedCategories: Set<CaptureResourceCategory> = []
     @Published private(set) var isStartingVPN: Bool = false
     @Published private(set) var proxyLog: String = ""
     @Published private(set) var isLoadingLog: Bool = false
@@ -84,10 +58,20 @@ final class CaptureStore: ObservableObject {
         tunnel.status == .connected
     }
 
+    var currentFilterCriteria: CaptureFilterCriteria {
+        CaptureFilterCriteria(
+            quickFilter: selectedFilter,
+            searchText: searchText,
+            excludedCategories: excludedCategories
+        )
+    }
+
+    var activeExclusionSummary: String? {
+        CaptureFilterCriteria.exclusionSummary(for: excludedCategories)
+    }
+
     var filteredCaptures: [Capture] {
-        captures.filter { capture in
-            selectedFilter.matches(capture) && capture.matches(query: searchText)
-        }
+        currentFilterCriteria.filter(captures)
     }
 
     var errorCount: Int {
@@ -99,17 +83,72 @@ final class CaptureStore: ObservableObject {
     }
 
     var isFiltered: Bool {
-        selectedFilter != .all || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        currentFilterCriteria.hasActiveFilters
     }
 
     func count(for filter: CaptureFilter) -> Int {
-        if filter == .all { return captures.count }
-        return captures.reduce(0) { $0 + (filter.matches($1) ? 1 : 0) }
+        let base = excludedCategories.isEmpty
+            ? captures
+            : captures.filter { !excludedCategories.contains($0.resourceCategory) }
+        if filter == .all { return base.count }
+        return base.reduce(0) { $0 + (filter.matches($1) ? 1 : 0) }
+    }
+
+    func toggleExcludedCategory(_ category: CaptureResourceCategory) {
+        Haptics.selection()
+        if excludedCategories.contains(category) {
+            excludedCategories.remove(category)
+        } else {
+            excludedCategories.insert(category)
+        }
+    }
+
+    func applyExclusionPreset(_ preset: ResourceExclusionPreset) {
+        Haptics.selection()
+        excludedCategories = preset.excludedCategories
     }
 
     func resetFilters() {
         selectedFilter = .all
         searchText = ""
+        excludedCategories = []
+    }
+
+    func loadCaptures(for sessionID: UUID) async -> [Capture] {
+        sessions.first { $0.id == sessionID }?.captures ?? []
+    }
+
+    func makeCurrentSessionExportContext() -> HARExportContext? {
+        guard !captures.isEmpty else { return nil }
+        let activeSession = activeSessionID.flatMap { id in sessions.first { $0.id == id } }
+        let startedAt = activeSession?.startedAt ?? captures.last?.startedDate ?? Date()
+        return HARExportContext(
+            title: "当前会话",
+            sessionStartedAt: startedAt,
+            allCaptures: captures,
+            baseFilterCriteria: currentFilterCriteria,
+            droppedInExtensionCount: activeSessionDroppedCount
+        )
+    }
+
+    func makeExportContext(
+        for sessionID: UUID,
+        filterCriteria: CaptureFilterCriteria = CaptureFilterCriteria()
+    ) async -> HARExportContext? {
+        guard let session = sessions.first(where: { $0.id == sessionID }) else { return nil }
+        let loaded = await loadCaptures(for: sessionID)
+        guard !loaded.isEmpty else { return nil }
+        return HARExportContext(
+            title: session.formattedCompactDateTime,
+            sessionStartedAt: session.startedAt,
+            allCaptures: loaded,
+            baseFilterCriteria: filterCriteria,
+            droppedInExtensionCount: session.droppedCount
+        )
+    }
+
+    func flushPendingPersistence() {
+        HistoryPersistence.saveSessions(sessions)
     }
 
     // MARK: - VPN Control

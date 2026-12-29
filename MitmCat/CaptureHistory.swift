@@ -5,17 +5,78 @@ struct CaptureSession: Codable, Identifiable, Hashable {
     let startedAt: Date
     var endedAt: Date?
     var captures: [Capture]
+    var droppedCount: Int64
+    var cachedRequestCount: Int?
+    var cachedErrorCount: Int?
+    var cachedTotalBytes: Int64?
+    var isCapturesLoaded: Bool
+
+    init(
+        id: UUID,
+        startedAt: Date,
+        endedAt: Date? = nil,
+        captures: [Capture],
+        droppedCount: Int64 = 0,
+        cachedRequestCount: Int? = nil,
+        cachedErrorCount: Int? = nil,
+        cachedTotalBytes: Int64? = nil,
+        isCapturesLoaded: Bool = true
+    ) {
+        self.id = id
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.captures = captures
+        self.droppedCount = droppedCount
+        self.cachedRequestCount = cachedRequestCount
+        self.cachedErrorCount = cachedErrorCount
+        self.cachedTotalBytes = cachedTotalBytes
+        self.isCapturesLoaded = isCapturesLoaded
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, startedAt, endedAt, captures, droppedCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        startedAt = try c.decode(Date.self, forKey: .startedAt)
+        endedAt = try c.decodeIfPresent(Date.self, forKey: .endedAt)
+        captures = try c.decodeIfPresent([Capture].self, forKey: .captures) ?? []
+        droppedCount = try c.decodeIfPresent(Int64.self, forKey: .droppedCount) ?? 0
+        cachedRequestCount = nil
+        cachedErrorCount = nil
+        cachedTotalBytes = nil
+        isCapturesLoaded = true
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(startedAt, forKey: .startedAt)
+        try c.encodeIfPresent(endedAt, forKey: .endedAt)
+        try c.encode(captures, forKey: .captures)
+        if droppedCount > 0 {
+            try c.encode(droppedCount, forKey: .droppedCount)
+        }
+    }
 
     var requestCount: Int {
-        captures.count
+        isCapturesLoaded ? captures.count : (cachedRequestCount ?? captures.count)
     }
 
     var errorCount: Int {
-        captures.reduce(0) { $0 + ($1.hasError ? 1 : 0) }
+        if isCapturesLoaded {
+            return captures.reduce(0) { $0 + ($1.hasError ? 1 : 0) }
+        }
+        return cachedErrorCount ?? 0
     }
 
     var totalBytes: Int64 {
-        captures.reduce(0) { $0 + $1.reqSize + $1.respSize }
+        if isCapturesLoaded {
+            return captures.reduce(0) { $0 + $1.reqSize + $1.respSize }
+        }
+        return cachedTotalBytes ?? 0
     }
 
     var formattedStartDateTime: String {

@@ -327,15 +327,16 @@ func (c *mitmTrackConn) Read(p []byte) (int, error) {
 			if c.proxy.recordTLSRejection(c.host, c.port, true) {
 				logf("%s 在 TLS 握手后拒绝 MITM（连接被重置），自动直通该主机", c.host)
 				captures.add(Capture{
-					Time:        time.Now().UTC().Format(time.RFC3339Nano),
-					Method:      "TLS",
-					Scheme:      "https",
-					Host:        c.host,
-					Path:        "(自动直通)",
-					Status:      0,
-					ReqHeaders:  map[string][]string{},
-					RespHeaders: map[string][]string{},
-					Error:       "Client rejected MITM certificate (non-system TLS or SSL pinning); switched host to passthrough",
+					SchemaVersion: currentSchemaVersion,
+					Time:          formatCaptureTime(time.Now()),
+					Method:        "TLS",
+					Scheme:        "https",
+					Host:          c.host,
+					Path:          "(自动直通)",
+					Status:        0,
+					ReqHeaders:    map[string][]string{},
+					RespHeaders:   map[string][]string{},
+					Error:         "Client rejected MITM certificate (non-system TLS or SSL pinning); switched host to passthrough",
 				})
 			}
 		}
@@ -412,6 +413,7 @@ func newProxy() (*proxy, error) {
 		Proxy:                 nil,
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
+		DisableCompression:    true,
 		MaxIdleConns:          24,
 		MaxIdleConnsPerHost:   4,
 		IdleConnTimeout:       30 * time.Second,
@@ -451,6 +453,7 @@ var (
 
 func startMitm(port int) error {
 	stopMitm()
+	captures.resetEpoch()
 	p, err := newProxy()
 	if err != nil {
 		return err
@@ -517,6 +520,33 @@ func hostOnly(h string) string {
 		return host
 	}
 	return strings.Trim(h, "[]")
+}
+
+func formatDisplayHost(rawHost, scheme string) string {
+	rawHost = strings.TrimSpace(rawHost)
+	if rawHost == "" {
+		return ""
+	}
+	host := rawHost
+	port := ""
+	if h, p, err := net.SplitHostPort(rawHost); err == nil {
+		host = h
+		port = p
+	} else {
+		host = strings.Trim(rawHost, "[]")
+	}
+	host = normalizeHost(host)
+	if host == "" {
+		return ""
+	}
+	isDefaultPort := (scheme == "https" && port == "443") || (scheme == "http" && port == "80")
+	if port != "" && !isDefaultPort {
+		return net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
 }
 
 func splitTarget(target string) (string, string, error) {
@@ -654,15 +684,16 @@ func (p *proxy) tunnel(conn net.Conn, br *bufio.Reader, host, port string) {
 		clientConn = &prefixConn{Conn: conn, prefix: prefix}
 	}
 	captures.add(Capture{
-		Time:        time.Now().UTC().Format(time.RFC3339Nano),
-		Method:      "CONNECT",
-		Scheme:      "tcp",
-		Host:        host,
-		Path:        ":" + port,
-		Status:      200,
-		DurationMS:  time.Since(start).Milliseconds(),
-		ReqHeaders:  map[string][]string{},
-		RespHeaders: map[string][]string{},
+		SchemaVersion: currentSchemaVersion,
+		Time:          formatCaptureTime(start),
+		Method:        "CONNECT",
+		Scheme:        "tcp",
+		Host:          host,
+		Path:          ":" + port,
+		Status:        200,
+		DurationMS:    time.Since(start).Milliseconds(),
+		ReqHeaders:    map[string][]string{},
+		RespHeaders:   map[string][]string{},
 	})
 	go func() {
 		_, _ = io.Copy(upstream, clientConn)
@@ -701,15 +732,16 @@ func (p *proxy) mitmConn(raw net.Conn, connectHost, connectPort string) {
 		if newlyBypassed {
 			logf("TLS 握手失败 (%s): %v，自动直通该主机", connectHost, err)
 			captures.add(Capture{
-				Time:        time.Now().UTC().Format(time.RFC3339Nano),
-				Method:      "TLS",
-				Scheme:      "https",
-				Host:        connectHost,
-				Path:        "(自动直通)",
-				Status:      0,
-				ReqHeaders:  map[string][]string{},
-				RespHeaders: map[string][]string{},
-				Error:       err.Error() + " (switched host to passthrough)",
+				SchemaVersion: currentSchemaVersion,
+				Time:          formatCaptureTime(time.Now()),
+				Method:        "TLS",
+				Scheme:        "https",
+				Host:          connectHost,
+				Path:          "(自动直通)",
+				Status:        0,
+				ReqHeaders:    map[string][]string{},
+				RespHeaders:   map[string][]string{},
+				Error:         err.Error() + " (switched host to passthrough)",
 			})
 		} else {
 			logf("TLS 握手失败 (%s): %v", connectHost, err)
@@ -832,6 +864,12 @@ func (p *proxy) handleControlRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	switch r.URL.Path {
+	case "/__mitmcat__/captures/page":
+		epoch, _ := strconv.ParseInt(r.URL.Query().Get("epoch"), 10, 64)
+		afterID, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+		maxBytes, _ := strconv.Atoi(r.URL.Query().Get("maxBytes"))
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write(capturesPageJSONBytes(epoch, afterID, maxBytes))
 	case "/__mitmcat__/captures":
 		afterID, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -861,25 +899,30 @@ func (p *proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
-	host := normalizeHost(hostOnly(r.Host))
-	if host == "" {
-		host = normalizeHost(hostOnly(r.URL.Host))
-	}
 	scheme := r.URL.Scheme
 	if scheme == "" {
 		// Non-CONNECT HTTP proxy requests always carry an absolute http:// URL;
 		// origin-form requests arrive over MITM TLS connections.
 		scheme = "https"
 	}
-	if host == "" {
+	rawHost := strings.TrimSpace(r.Host)
+	if rawHost == "" {
+		rawHost = strings.TrimSpace(r.URL.Host)
+	}
+	displayHost := formatDisplayHost(rawHost, scheme)
+	if displayHost == "" {
 		http.Error(w, "mitmcat: missing host", http.StatusBadGateway)
 		return
 	}
 
 	reqHeaders := cloneHeader(r.Header)
-	reqPreview := &limitedBuffer{limit: maxPreviewBytes}
+	if _, hasHost := reqHeaders["Host"]; !hasHost && rawHost != "" {
+		reqHeaders["Host"] = []string{rawHost}
+	}
+	reqBuf := newLimitedBuffer(captureLimitForHeaders(r.Header), inFlightBudget)
+	defer reqBuf.release()
 
-	const maxBufferedReqBody = 1 << 20 // 1 MiB: safe to buffer for retries, stream larger/chunked bodies.
+	const maxBufferedReqBody = 512 * 1024 // 512 KiB: safe to buffer for retries, stream larger/chunked bodies.
 	var outBody io.Reader
 	var outContentLength int64
 	if r.Body != nil && r.Body != http.NoBody && (r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
@@ -887,15 +930,15 @@ func (p *proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.ContentLength > 0 && r.ContentLength <= maxBufferedReqBody {
 			buf, readErr := io.ReadAll(io.LimitReader(r.Body, maxBufferedReqBody+1))
 			if readErr != nil {
-				logf("读取请求体 %s %s%s: %v", r.Method, host, r.URL.RequestURI(), readErr)
+				logf("读取请求体 %s %s%s: %v", r.Method, displayHost, r.URL.RequestURI(), readErr)
 				http.Error(w, "mitmcat: read request body: "+readErr.Error(), http.StatusBadRequest)
 				return
 			}
-			_, _ = reqPreview.Write(buf)
+			_, _ = reqBuf.Write(buf)
 			outBody = bytes.NewReader(buf)
 			outContentLength = int64(len(buf))
 		} else {
-			outBody = io.TeeReader(r.Body, reqPreview)
+			outBody = io.TeeReader(r.Body, reqBuf)
 			if r.ContentLength >= 0 {
 				outContentLength = r.ContentLength
 			} else {
@@ -906,14 +949,14 @@ func (p *proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	outURL := *r.URL
 	outURL.Scheme = scheme
-	outURL.Host = r.Host
+	outURL.Host = rawHost
 	if outURL.Host == "" {
-		outURL.Host = host
+		outURL.Host = displayHost
 	}
 
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), outBody)
 	if err != nil {
-		logf("构造请求 %s %s%s: %v", r.Method, host, r.URL.RequestURI(), err)
+		logf("构造请求 %s %s%s: %v", r.Method, displayHost, r.URL.RequestURI(), err)
 		http.Error(w, "mitmcat: invalid request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -928,25 +971,31 @@ func (p *proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := p.client.Transport.RoundTrip(outReq)
 	if err != nil {
-		logf("请求上游 %s %s%s: %v", r.Method, host, r.URL.RequestURI(), err)
-		captures.add(Capture{
-			Time:        time.Now().UTC().Format(time.RFC3339Nano),
-			Method:      r.Method,
-			Scheme:      scheme,
-			Host:        host,
-			Path:        r.URL.RequestURI(),
-			Status:      502,
-			DurationMS:  time.Since(start).Milliseconds(),
-			ReqSize:     reqPreview.total,
-			ReqHeaders:  reqHeaders,
-			RespHeaders: map[string][]string{},
-			ReqPreview:  makePreview(reqPreview.buf, reqPreview.total),
-			Error:       err.Error(),
-		})
+		reqRaw, reqTotal, reqTrunc := reqBuf.snapshot()
+		reqCaptured := buildCapturedBody(reqRaw, reqTotal, reqTrunc, r.Header)
+		logf("请求上游 %s %s%s: %v", r.Method, displayHost, r.URL.RequestURI(), err)
+		captures.addWithBodies(Capture{
+			SchemaVersion: currentSchemaVersion,
+			Time:          formatCaptureTime(start),
+			Method:        r.Method,
+			Scheme:        scheme,
+			Host:          displayHost,
+			Path:          r.URL.RequestURI(),
+			HTTPVersion:   r.Proto,
+			Status:        502,
+			StatusText:    http.StatusText(http.StatusBadGateway),
+			DurationMS:    time.Since(start).Milliseconds(),
+			ReqSize:       reqTotal,
+			ReqHeaders:    reqHeaders,
+			RespHeaders:   map[string][]string{},
+			Error:         err.Error(),
+		}, reqCaptured, capturedBody{state: bodyStateEmpty})
 		http.Error(w, "mitmcat: upstream error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
+
+	waitMS := time.Since(start).Milliseconds()
 
 	respHeaders := cloneHeader(resp.Header)
 	copyHeader(w.Header(), resp.Header)
@@ -959,33 +1008,53 @@ func (p *proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	respPreview := &limitedBuffer{limit: maxPreviewBytes}
+	respBuf := newLimitedBuffer(captureLimitForHeaders(resp.Header), inFlightBudget)
+	defer respBuf.release()
 	var respBytes int64
 	var copyErr error
 	if bodyAllowed {
-		respBytes, copyErr = copyWithFlush(w, respPreview, resp.Body)
+		respBytes, copyErr = copyWithFlush(w, respBuf, resp.Body)
+	}
+
+	reqRaw, reqTotal, reqTrunc := reqBuf.snapshot()
+	respRaw, respTotal, respTrunc := respBuf.snapshot()
+	reqCaptured := buildCapturedBody(reqRaw, reqTotal, reqTrunc, r.Header)
+	respCaptured := buildCapturedBody(respRaw, respTotal, respTrunc, resp.Header)
+
+	proto := resp.Proto
+	if proto == "" {
+		proto = r.Proto
+	}
+	statusText := strings.TrimSpace(resp.Status)
+	if prefix := strconv.Itoa(resp.StatusCode) + " "; strings.HasPrefix(statusText, prefix) {
+		statusText = strings.TrimSpace(strings.TrimPrefix(statusText, prefix))
+	}
+	if statusText == "" {
+		statusText = http.StatusText(resp.StatusCode)
 	}
 
 	c := Capture{
-		Time:        time.Now().UTC().Format(time.RFC3339Nano),
-		Method:      r.Method,
-		Scheme:      scheme,
-		Host:        host,
-		Path:        r.URL.RequestURI(),
-		Status:      resp.StatusCode,
-		DurationMS:  time.Since(start).Milliseconds(),
-		ReqSize:     reqPreview.total,
-		RespSize:    respBytes,
-		ReqHeaders:  reqHeaders,
-		RespHeaders: respHeaders,
-		ReqPreview:  makePreview(reqPreview.buf, reqPreview.total),
-		RespPreview: makePreview(respPreview.buf, respPreview.total),
+		SchemaVersion: currentSchemaVersion,
+		Time:          formatCaptureTime(start),
+		Method:        r.Method,
+		Scheme:        scheme,
+		Host:          displayHost,
+		Path:          r.URL.RequestURI(),
+		HTTPVersion:   proto,
+		Status:        resp.StatusCode,
+		StatusText:    statusText,
+		DurationMS:    time.Since(start).Milliseconds(),
+		WaitMS:        &waitMS,
+		ReqSize:       reqTotal,
+		RespSize:      respBytes,
+		ReqHeaders:    reqHeaders,
+		RespHeaders:   respHeaders,
 	}
 	if copyErr != nil {
 		c.Error = copyErr.Error()
-		logf("复制响应体 %s %s%s: %v", r.Method, host, r.URL.RequestURI(), copyErr)
+		logf("复制响应体 %s %s%s: %v", r.Method, displayHost, r.URL.RequestURI(), copyErr)
 	}
-	captures.add(c)
+	captures.addWithBodies(c, reqCaptured, respCaptured)
 	logf("%s %s %s%s -> %d (%dms, req=%dB, resp=%dB)",
-		r.Method, scheme, host, r.URL.RequestURI(), resp.StatusCode, c.DurationMS, reqPreview.total, respBytes)
+		r.Method, scheme, displayHost, r.URL.RequestURI(), resp.StatusCode, c.DurationMS, reqTotal, respBytes)
 }

@@ -90,6 +90,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         let command = String(decoding: messageData, as: UTF8.self)
+        if command.hasPrefix("__captures_page__:") {
+            let suffix = command.dropFirst("__captures_page__:".count)
+            let parts = suffix.split(separator: ":", omittingEmptySubsequences: false)
+            let epoch = parts.count > 0 ? (Int64(parts[0]) ?? 0) : 0
+            let afterID = parts.count > 1 ? (Int64(parts[1]) ?? 0) : 0
+            let maxBytes = parts.count > 2 ? (Int32(parts[2]) ?? 0) : 0
+            var length: Int32 = 0
+            let ptr = mitmcat_captures_page_json(epoch, afterID, maxBytes, &length)
+            completionHandler?(takeCBytes(ptr, length: length))
+            return
+        }
         if command.hasPrefix("__captures_since__:") {
             let suffix = command.dropFirst("__captures_since__:".count)
             let afterID = Int64(suffix) ?? 0
@@ -116,6 +127,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard let pointer else { return nil }
         defer { mitmcat_free_string(pointer) }
         return Data(String(cString: pointer).utf8)
+    }
+
+    private func takeCBytes(_ pointer: UnsafeMutablePointer<CChar>?, length: Int32) -> Data? {
+        guard let pointer else { return nil }
+        let count = max(0, Int(length))
+        if count == 0 {
+            mitmcat_free_string(pointer)
+            return Data()
+        }
+        return Data(bytesNoCopy: pointer, count: count, deallocator: .custom { ptr, _ in
+            mitmcat_free_string(ptr.assumingMemoryBound(to: CChar.self))
+        })
     }
 
     /// Loopback tunnel: swap IPv4 source/destination and write the packet back.

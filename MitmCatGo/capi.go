@@ -20,7 +20,7 @@ func configureExtensionMemory() {
 	memOnce.Do(func() {
 		// iOS Network Extensions have a strict ~50 MiB Jetsam limit.
 		debug.SetGCPercent(25)
-		debug.SetMemoryLimit(24 << 20)
+		debug.SetMemoryLimit(28 << 20)
 	})
 }
 
@@ -68,6 +68,18 @@ func mitmcat_captures_json() *C.char {
 //export mitmcat_captures_since_json
 func mitmcat_captures_since_json(afterID C.longlong) *C.char {
 	return C.CString(capturesSinceJSON(int64(afterID)))
+}
+
+//export mitmcat_captures_page_json
+func mitmcat_captures_page_json(epoch C.longlong, afterID C.longlong, maxBytes C.int, outLen *C.int) *C.char {
+	data := capturesPageJSONBytes(int64(epoch), int64(afterID), int(maxBytes))
+	if outLen != nil {
+		*outLen = C.int(len(data))
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	return (*C.char)(C.CBytes(data))
 }
 
 //export mitmcat_clear_captures
