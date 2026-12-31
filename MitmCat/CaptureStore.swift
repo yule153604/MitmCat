@@ -397,23 +397,39 @@ final class CaptureStore: ObservableObject {
 
     private func mergeCaptures(_ fresh: [Capture], bodyBytes: Int) {
         var merged = Array(fresh.reversed()) + captures
-        let bodyBudget = 64 * 1024 * 1024
+        let bodyBudget = 96 * 1024 * 1024
         storedBodyBytes += bodyBytes
-        // 两轮均从最旧的请求开始，优先回收媒体、二进制和大正文。
-        for priorityOnly in [true, false] {
+        // 严格 4 级优先级，每级都从最旧的请求开始回收：
+        // 1) 媒体/二进制/字体  2) CSS/JS 静态资源  3) >= 64 KiB 大正文  4) 其余小正文（最后才动）。
+        enum EvictionTier {
+            case mediaBinary, staticAsset, largeBody, remaining
+            func matches(_ capture: Capture) -> Bool {
+                switch self {
+                case .mediaBinary:
+                    switch capture.resourceCategory {
+                    case .image, .media, .font, .binary: return true
+                    default: return false
+                    }
+                case .staticAsset:
+                    switch capture.resourceCategory {
+                    case .stylesheet, .script: return true
+                    default: return false
+                    }
+                case .largeBody:
+                    return capture.storedBodyByteCount >= 64 * 1024
+                case .remaining:
+                    return true
+                }
+            }
+        }
+        tierLoop: for tier in [EvictionTier.mediaBinary, .staticAsset, .largeBody, .remaining] {
             guard storedBodyBytes > bodyBudget else { break }
             for index in merged.indices.reversed() {
                 let size = merged[index].storedBodyByteCount
-                guard size > 0 else { continue }
-                if priorityOnly && size < 128 * 1024 {
-                    switch merged[index].resourceCategory {
-                    case .image, .media, .font, .binary: break
-                    default: continue
-                    }
-                }
+                guard size > 0, tier.matches(merged[index]) else { continue }
                 merged[index] = merged[index].evictingBodies()
                 storedBodyBytes -= size
-                if storedBodyBytes <= bodyBudget { break }
+                if storedBodyBytes <= bodyBudget { break tierLoop }
             }
         }
         if merged.count > 5_000 {

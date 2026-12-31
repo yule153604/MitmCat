@@ -6,14 +6,15 @@ package main
 import "C"
 
 import (
+	"path/filepath"
 	"runtime/debug"
 	"sync"
 	"unsafe"
 )
 
 var (
-	cAPIMu    sync.Mutex
-	memOnce   sync.Once
+	cAPIMu  sync.Mutex
+	memOnce sync.Once
 )
 
 func configureExtensionMemory() {
@@ -39,7 +40,11 @@ func mitmcat_start(port C.int, logPath *C.char) C.int {
 	defer cAPIMu.Unlock()
 	configureExtensionMemory()
 	if logPath != nil && *logPath != 0 {
-		setLogPath(C.GoString(logPath))
+		lp := C.GoString(logPath)
+		setLogPath(lp)
+		// Reuse the extension's temp directory (where logPath lives) as the
+		// bounded disk-spill directory; no App Group entitlement required.
+		captures.setSpoolDir(filepath.Dir(lp))
 	}
 	if port <= 0 || port > 65535 {
 		return -1

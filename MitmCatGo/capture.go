@@ -10,6 +10,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -20,17 +22,26 @@ const (
 	currentSchemaVersion = 2
 
 	maxTextCaptureBytes     = 512 * 1024 // 512 KiB for text / API / compressible bodies
+	maxStaticCaptureBytes   = 256 * 1024 // 256 KiB for static front-end assets (JS / CSS)
 	maxProtobufCaptureBytes = 128 * 1024 // 128 KiB for protobuf / gRPC payloads
 	maxMediaCaptureBytes    = 64 * 1024  // 64 KiB for images / audio / video / fonts / binary
 	maxDefaultCaptureBytes  = 128 * 1024 // 128 KiB fallback
 	maxDecompressedBytes    = 1 << 20    // 1 MiB decompression bomb cap
 
-	storeMaxItems        = 1000
-	storeMaxMemoryBytes  = 8 << 20  // 8 MiB stored budget inside PacketTunnel
-	inFlightMaxBytes     = 4 << 20  // 4 MiB global concurrent in-flight body buffer budget
-	defaultPageMaxBytes  = 768 * 1024
-	minPageMaxBytes      = 64 * 1024
-	maxPageMaxBytes      = 2 << 20
+	storeMaxItems       = 2000
+	storeMaxMemoryBytes = 4 << 20  // 4 MiB hot body budget inside PacketTunnel
+	storeMaxSpoolBytes  = 96 << 20 // 96 MiB bounded on-disk spill budget
+	inFlightMaxBytes    = 4 << 20  // 4 MiB global concurrent in-flight body buffer budget
+	defaultPageMaxBytes = 768 * 1024
+	minPageMaxBytes     = 64 * 1024
+	maxPageMaxBytes     = 2 << 20
+
+	// Threshold slack: compact the append-only spool file once its physical
+	// size exceeds maxSpoolBytes + this slack while live bytes stay small.
+	spoolCompactSlackBytes = 32 << 20 // 32 MiB
+
+	// largeBodyThreshold marks the boundary protecting small API/login bodies.
+	largeBodyThreshold = 32 * 1024 // 32 KiB
 )
 
 const (
@@ -92,48 +103,58 @@ type capturedBody struct {
 	state       string
 	decodedSize *int64
 	isMedia     bool
+	isStatic    bool   // static front-end asset (JS / CSS)
+	mime        string // normalized MIME type, used for classification
+}
+
+// bodyLoc points at a body that has been spilled to the on-disk spool file.
+type bodyLoc struct {
+	offset int64
+	length int
 }
 
 type storedCapture struct {
-	meta        Capture
-	reqData     []byte
-	reqIsText   bool
-	respData    []byte
-	respIsText  bool
-	respIsMedia bool
-	metaBytes   int
-	bodyBytes   int
+	meta         Capture
+	reqData      []byte
+	reqIsText    bool
+	respData     []byte
+	respIsText   bool
+	respIsMedia  bool
+	respIsStatic bool
+	reqLoc       *bodyLoc // non-nil when the request body lives in the spool file
+	respLoc      *bodyLoc // non-nil when the response body lives in the spool file
+	synced       bool     // already delivered to the app (ID <= afterID cursor)
+	metaBytes    int
+	bodyBytes    int // live in-memory body bytes only (excludes spilled bodies)
 }
 
 func (e *storedCapture) totalBytes() int {
 	return e.metaBytes + e.bodyBytes
 }
 
-func (e *storedCapture) materialize() Capture {
-	c := e.meta
-	if len(e.reqData) > 0 {
-		if e.reqIsText {
-			c.ReqPreview = string(e.reqData)
-		} else {
-			c.ReqBodyBase64 = base64.StdEncoding.EncodeToString(e.reqData)
-		}
+func (e *storedCapture) reqBodyLen() int {
+	if e.reqLoc != nil {
+		return e.reqLoc.length
 	}
-	if len(e.respData) > 0 {
-		if e.respIsText {
-			c.RespPreview = string(e.respData)
-		} else {
-			c.RespBodyBase64 = base64.StdEncoding.EncodeToString(e.respData)
-		}
-	}
-	return c
+	return len(e.reqData)
 }
 
+func (e *storedCapture) respBodyLen() int {
+	if e.respLoc != nil {
+		return e.respLoc.length
+	}
+	return len(e.respData)
+}
+
+func (e *storedCapture) hasReqBody() bool  { return len(e.reqData) > 0 || e.reqLoc != nil }
+func (e *storedCapture) hasRespBody() bool { return len(e.respData) > 0 || e.respLoc != nil }
+
 func (e *storedCapture) estimatedSerializedBytes() int {
-	reqBytes := len(e.reqData)
+	reqBytes := e.reqBodyLen()
 	if !e.reqIsText {
 		reqBytes = base64.StdEncoding.EncodedLen(reqBytes)
 	}
-	respBytes := len(e.respData)
+	respBytes := e.respBodyLen()
 	if !e.respIsText {
 		respBytes = base64.StdEncoding.EncodedLen(respBytes)
 	}
@@ -149,6 +170,15 @@ type captureStore struct {
 	maxItems   int
 	maxBytes   int
 	totalBytes int
+
+	// Bounded on-disk spill (spool). Guarded by mu.
+	spoolDir          string
+	spoolFile         *os.File
+	spoolPath         string
+	spoolOffset       int64 // current append position == physical file size
+	spoolBytes        int   // live logical bytes referenced on disk (budget counter)
+	maxSpoolBytes     int
+	spoolCompactSlack int64
 }
 
 func nextEpoch(prev int64) int64 {
@@ -161,10 +191,55 @@ func nextEpoch(prev int64) int64 {
 
 func newCaptureStore(maxItems, maxBytes int) *captureStore {
 	return &captureStore{
-		epoch:    nextEpoch(0),
-		maxItems: maxItems,
-		maxBytes: maxBytes,
+		epoch:             nextEpoch(0),
+		maxItems:          maxItems,
+		maxBytes:          maxBytes,
+		maxSpoolBytes:     storeMaxSpoolBytes,
+		spoolCompactSlack: spoolCompactSlackBytes,
 	}
+}
+
+// materialize rebuilds a Capture, reading spilled bodies back from disk on demand.
+// Temporary slices are released with the returned value and never cached in RAM.
+func (s *captureStore) materialize(e *storedCapture) Capture {
+	c := e.meta
+
+	reqData := e.reqData
+	if e.reqLoc != nil {
+		if buf, ok := s.readSpoolLocked(e.reqLoc); ok {
+			reqData = buf
+		} else {
+			c.ReqBodyEncoding = ""
+			c.ReqBodyState = bodyStateEvicted
+			reqData = nil
+		}
+	}
+	if len(reqData) > 0 {
+		if e.reqIsText {
+			c.ReqPreview = string(reqData)
+		} else {
+			c.ReqBodyBase64 = base64.StdEncoding.EncodeToString(reqData)
+		}
+	}
+
+	respData := e.respData
+	if e.respLoc != nil {
+		if buf, ok := s.readSpoolLocked(e.respLoc); ok {
+			respData = buf
+		} else {
+			c.RespBodyEncoding = ""
+			c.RespBodyState = bodyStateEvicted
+			respData = nil
+		}
+	}
+	if len(respData) > 0 {
+		if e.respIsText {
+			c.RespPreview = string(respData)
+		} else {
+			c.RespBodyBase64 = base64.StdEncoding.EncodeToString(respData)
+		}
+	}
+	return c
 }
 
 func estimateMetaBytes(c *Capture) int {
@@ -255,14 +330,15 @@ func (s *captureStore) addWithBodies(c Capture, reqBody, respBody capturedBody) 
 	}
 
 	entry := storedCapture{
-		meta:        c,
-		reqData:     reqBody.data,
-		reqIsText:   reqBody.isText,
-		respData:    respBody.data,
-		respIsText:  respBody.isText,
-		respIsMedia: respBody.isMedia,
-		metaBytes:   estimateMetaBytes(&c),
-		bodyBytes:   cap(reqBody.data) + cap(respBody.data),
+		meta:         c,
+		reqData:      reqBody.data,
+		reqIsText:    reqBody.isText,
+		respData:     respBody.data,
+		respIsText:   respBody.isText,
+		respIsMedia:  respBody.isMedia,
+		respIsStatic: classifyRespStatic(c.Method, respBody),
+		metaBytes:    estimateMetaBytes(&c),
+		bodyBytes:    cap(reqBody.data) + cap(respBody.data),
 	}
 
 	s.items = append(s.items, entry)
@@ -270,11 +346,32 @@ func (s *captureStore) addWithBodies(c Capture, reqBody, respBody capturedBody) 
 	s.enforceBudgetLocked()
 }
 
+// classifyRespStatic decides whether a response body should be treated as a
+// low-value static front-end asset for eviction. Business write methods
+// (POST/PUT/PATCH/DELETE) are never classified as static.
+func classifyRespStatic(method string, respBody capturedBody) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return false
+	}
+	if respBody.isStatic {
+		return true
+	}
+	// A large (> 64 KiB) GET text payload that is not a JSON API response is
+	// treated as a bulky page/static resource rather than business data.
+	if strings.EqualFold(strings.TrimSpace(method), http.MethodGet) &&
+		respBody.isText && len(respBody.data) > 64*1024 &&
+		!strings.Contains(respBody.mime, "json") {
+		return true
+	}
+	return false
+}
+
 func (s *captureStore) enforceBudgetLocked() {
 	if s.maxItems > 0 && len(s.items) > s.maxItems {
 		excess := len(s.items) - s.maxItems
 		for i := 0; i < excess; i++ {
-			s.totalBytes -= s.items[i].totalBytes()
+			s.accountDropLocked(&s.items[i])
 		}
 		s.dropped += int64(excess)
 		trimmed := make([]storedCapture, s.maxItems)
@@ -282,31 +379,21 @@ func (s *captureStore) enforceBudgetLocked() {
 		s.items = trimmed
 	}
 
-	if s.maxBytes <= 0 || s.totalBytes <= s.maxBytes {
-		return
+	// First relieve RAM pressure losslessly by spilling oldest/synced bodies to
+	// the bounded spool file. Only fall back to true eviction when spilling is
+	// unavailable/exhausted, or the spool budget itself is exceeded.
+	if s.overMemoryLocked() && s.spoolFile != nil {
+		s.spillToSpoolLocked()
 	}
 
-	// Pass 1: evict oldest binary/media response bodies while preserving full metadata.
-	for i := 0; i < len(s.items)-1 && s.totalBytes > s.maxBytes; i++ {
-		if len(s.items[i].respData) > 0 && (s.items[i].respIsMedia || !s.items[i].respIsText) {
-			s.evictRespBodyLocked(i)
-		}
+	if s.needsEvictionLocked() {
+		s.evictWithPriorityLocked()
 	}
 
-	// Pass 2: evict oldest text/request bodies from oldest entries while keeping metadata.
-	for i := 0; i < len(s.items)-1 && s.totalBytes > s.maxBytes; i++ {
-		if len(s.items[i].respData) > 0 {
-			s.evictRespBodyLocked(i)
-		}
-		if s.totalBytes > s.maxBytes && len(s.items[i].reqData) > 0 {
-			s.evictReqBodyLocked(i)
-		}
-	}
-
-	// Pass 3: if metadata alone still exceeds maxBytes, drop oldest whole entries.
+	// If metadata alone still exceeds the RAM budget, drop oldest whole entries.
 	dropCount := 0
-	for dropCount < len(s.items)-1 && s.totalBytes > s.maxBytes {
-		s.totalBytes -= s.items[dropCount].totalBytes()
+	for dropCount < len(s.items)-1 && s.overMemoryLocked() {
+		s.accountDropLocked(&s.items[dropCount])
 		dropCount++
 	}
 	if dropCount > 0 {
@@ -319,28 +406,342 @@ func (s *captureStore) enforceBudgetLocked() {
 	if s.totalBytes < 0 {
 		s.totalBytes = 0
 	}
+	if s.spoolBytes < 0 {
+		s.spoolBytes = 0
+	}
+
+	s.maybeCompactSpoolLocked()
+}
+
+func (s *captureStore) overMemoryLocked() bool {
+	return s.maxBytes > 0 && s.totalBytes > s.maxBytes
+}
+
+func (s *captureStore) overSpoolLocked() bool {
+	return s.maxSpoolBytes > 0 && s.spoolBytes > s.maxSpoolBytes
+}
+
+func (s *captureStore) needsEvictionLocked() bool {
+	return s.overMemoryLocked() || s.overSpoolLocked()
+}
+
+// accountDropLocked decrements all budget counters for an entry about to be
+// removed entirely (does not touch the physical spool file; the append-only
+// file is reclaimed by compaction / reopen).
+func (s *captureStore) accountDropLocked(e *storedCapture) {
+	s.totalBytes -= e.totalBytes()
+	if e.reqLoc != nil {
+		s.spoolBytes -= e.reqLoc.length
+	}
+	if e.respLoc != nil {
+		s.spoolBytes -= e.respLoc.length
+	}
+}
+
+// spillToSpoolLocked moves in-memory bodies to the spool file, synced bodies
+// first (to immediately free RAM for unsynced new traffic), then oldest-first.
+func (s *captureStore) spillToSpoolLocked() {
+	for _, syncedOnly := range []bool{true, false} {
+		for i := 0; i < len(s.items) && s.overMemoryLocked(); i++ {
+			e := &s.items[i]
+			if syncedOnly && !e.synced {
+				continue
+			}
+			if len(e.respData) > 0 {
+				if !s.spillBodyLocked(i, false) {
+					return // spool full or write failed: degrade to eviction
+				}
+			}
+			if s.overMemoryLocked() && len(e.reqData) > 0 {
+				if !s.spillBodyLocked(i, true) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// spillBodyLocked appends one in-memory body to the spool file and frees its
+// RAM. Returns false (without panicking) when the spool budget is reached or
+// the write fails, signalling the caller to fall back to eviction.
+func (s *captureStore) spillBodyLocked(idx int, isReq bool) bool {
+	e := &s.items[idx]
+	var data []byte
+	if isReq {
+		data = e.reqData
+	} else {
+		data = e.respData
+	}
+	length := len(data)
+	if length == 0 {
+		return true
+	}
+	if s.maxSpoolBytes > 0 && s.spoolBytes+length > s.maxSpoolBytes {
+		return false
+	}
+	off, err := s.appendSpoolLocked(data)
+	if err != nil {
+		return false
+	}
+	freed := cap(data)
+	loc := &bodyLoc{offset: off, length: length}
+	if isReq {
+		e.reqData = nil
+		e.reqLoc = loc
+	} else {
+		e.respData = nil
+		e.respLoc = loc
+	}
+	e.bodyBytes -= freed
+	s.totalBytes -= freed
+	s.spoolBytes += length
+	return true
+}
+
+// evictWithPriorityLocked permanently drops bodies in a strict 4-tier order,
+// oldest/synced first within each tier, never touching the newest entry.
+// Request bodies (business payloads) are only released as a last resort.
+func (s *captureStore) evictWithPriorityLocked() {
+	lastIdx := len(s.items) - 1
+	tiers := []func(e *storedCapture) bool{
+		func(e *storedCapture) bool { return e.respIsMedia || !e.respIsText },       // 1: media / binary
+		func(e *storedCapture) bool { return e.respIsStatic },                       // 2: static JS / CSS
+		func(e *storedCapture) bool { return e.respBodyLen() > largeBodyThreshold }, // 3: large bodies
+		func(e *storedCapture) bool { return true },                                 // 4: remaining small bodies
+	}
+	for _, match := range tiers {
+		for _, syncedOnly := range []bool{true, false} {
+			for i := 0; i < len(s.items) && s.needsEvictionLocked(); i++ {
+				if i == lastIdx {
+					continue
+				}
+				e := &s.items[i]
+				if syncedOnly && !e.synced {
+					continue
+				}
+				if !match(e) {
+					continue
+				}
+				if e.hasRespBody() && s.bodyHelpsBudgetLocked(e.respLoc != nil) {
+					s.evictRespBodyLocked(i)
+				}
+			}
+		}
+	}
+
+	// Last resort: release request bodies (oldest first, never the newest).
+	for _, syncedOnly := range []bool{true, false} {
+		for i := 0; i < len(s.items) && s.needsEvictionLocked(); i++ {
+			if i == lastIdx {
+				continue
+			}
+			e := &s.items[i]
+			if syncedOnly && !e.synced {
+				continue
+			}
+			if e.hasReqBody() && s.bodyHelpsBudgetLocked(e.reqLoc != nil) {
+				s.evictReqBodyLocked(i)
+			}
+		}
+	}
+}
+
+// bodyHelpsBudgetLocked reports whether evicting a body stored at the given
+// location would relieve a currently-exceeded budget, avoiding needless loss.
+func (s *captureStore) bodyHelpsBudgetLocked(spooled bool) bool {
+	if spooled {
+		return s.overSpoolLocked()
+	}
+	return s.overMemoryLocked()
 }
 
 func (s *captureStore) evictRespBodyLocked(idx int) {
 	e := &s.items[idx]
-	freed := cap(e.respData)
-	e.respData = nil
+	if e.respLoc != nil {
+		s.spoolBytes -= e.respLoc.length
+		e.respLoc = nil
+	} else {
+		freed := cap(e.respData)
+		e.bodyBytes -= freed
+		s.totalBytes -= freed
+		e.respData = nil
+	}
 	e.respIsText = false
-	e.bodyBytes -= freed
-	s.totalBytes -= freed
 	e.meta.RespBodyEncoding = ""
 	e.meta.RespBodyState = bodyStateEvicted
 }
 
 func (s *captureStore) evictReqBodyLocked(idx int) {
 	e := &s.items[idx]
-	freed := cap(e.reqData)
-	e.reqData = nil
+	if e.reqLoc != nil {
+		s.spoolBytes -= e.reqLoc.length
+		e.reqLoc = nil
+	} else {
+		freed := cap(e.reqData)
+		e.bodyBytes -= freed
+		s.totalBytes -= freed
+		e.reqData = nil
+	}
 	e.reqIsText = false
-	e.bodyBytes -= freed
-	s.totalBytes -= freed
 	e.meta.ReqBodyEncoding = ""
 	e.meta.ReqBodyState = bodyStateEvicted
+}
+
+// --- Disk spool file management (all helpers require s.mu held) ---
+
+func (s *captureStore) appendSpoolLocked(data []byte) (int64, error) {
+	if s.spoolFile == nil {
+		return 0, errors.New("spool file not open")
+	}
+	off := s.spoolOffset
+	n, err := s.spoolFile.Write(data)
+	if err != nil {
+		// Rewind the write position so the partial/garbage tail is overwritten
+		// by the next append and our offset bookkeeping stays consistent.
+		_, _ = s.spoolFile.Seek(s.spoolOffset, io.SeekStart)
+		return 0, err
+	}
+	s.spoolOffset += int64(n)
+	return off, nil
+}
+
+func (s *captureStore) readSpoolLocked(loc *bodyLoc) ([]byte, bool) {
+	if s.spoolFile == nil || loc == nil || loc.length <= 0 {
+		return nil, false
+	}
+	buf := make([]byte, loc.length)
+	n, err := s.spoolFile.ReadAt(buf, loc.offset)
+	if err != nil || n != loc.length {
+		return nil, false
+	}
+	return buf, true
+}
+
+func (s *captureStore) openSpoolLocked() {
+	if s.spoolDir == "" {
+		return
+	}
+	f, err := os.CreateTemp(s.spoolDir, "mitmcat-spool-*.bin")
+	if err != nil {
+		s.spoolFile = nil
+		s.spoolPath = ""
+		return
+	}
+	s.spoolFile = f
+	s.spoolPath = f.Name()
+	s.spoolOffset = 0
+	s.spoolBytes = 0
+}
+
+func (s *captureStore) closeSpoolLocked() {
+	if s.spoolFile != nil {
+		name := s.spoolPath
+		_ = s.spoolFile.Close()
+		if name != "" {
+			_ = os.Remove(name)
+		}
+	}
+	s.spoolFile = nil
+	s.spoolPath = ""
+	s.spoolOffset = 0
+	s.spoolBytes = 0
+}
+
+// maybeCompactSpoolLocked rebuilds the append-only spool file once it has grown
+// well beyond the budget while only a small fraction of it is still live.
+func (s *captureStore) maybeCompactSpoolLocked() {
+	if s.spoolFile == nil || s.spoolDir == "" {
+		return
+	}
+	if s.spoolOffset <= int64(s.maxSpoolBytes)+s.spoolCompactSlack {
+		return
+	}
+	if int64(s.spoolBytes)*2 >= s.spoolOffset {
+		return
+	}
+	s.compactSpoolLocked()
+}
+
+func (s *captureStore) compactSpoolLocked() {
+	newF, err := os.CreateTemp(s.spoolDir, "mitmcat-spool-*.bin")
+	if err != nil {
+		return
+	}
+	var off int64
+	ok := true
+	for i := range s.items {
+		for _, isReq := range []bool{true, false} {
+			var loc *bodyLoc
+			if isReq {
+				loc = s.items[i].reqLoc
+			} else {
+				loc = s.items[i].respLoc
+			}
+			if loc == nil {
+				continue
+			}
+			buf, read := s.readSpoolLocked(loc)
+			if !read {
+				ok = false
+				break
+			}
+			n, werr := newF.Write(buf)
+			if werr != nil {
+				ok = false
+				break
+			}
+			loc.offset = off
+			off += int64(n)
+		}
+		if !ok {
+			break
+		}
+	}
+	if !ok {
+		_ = newF.Close()
+		_ = os.Remove(newF.Name())
+		return
+	}
+	oldName := s.spoolPath
+	_ = s.spoolFile.Close()
+	if oldName != "" {
+		_ = os.Remove(oldName)
+	}
+	s.spoolFile = newF
+	s.spoolPath = newF.Name()
+	s.spoolOffset = off
+}
+
+// setSpoolDir enables the bounded disk spill in dir, clearing any stale spool
+// files left behind by a previous run and opening a fresh epoch file.
+func (s *captureStore) setSpoolDir(dir string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeSpoolLocked()
+	s.spoolDir = dir
+	cleanupSpoolDir(dir)
+	s.openSpoolLocked()
+}
+
+// closeSpool closes and removes the active spool file without reopening it
+// (used on proxy stop).
+func (s *captureStore) closeSpool() {
+	s.mu.Lock()
+	s.closeSpoolLocked()
+	s.mu.Unlock()
+}
+
+func cleanupSpoolDir(dir string) {
+	if dir == "" {
+		return
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "mitmcat-spool-*.bin"))
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		_ = os.Remove(m)
+	}
 }
 
 func (s *captureStore) snapshot() []Capture {
@@ -358,7 +759,7 @@ func (s *captureStore) snapshotSince(afterID int64) []Capture {
 		if s.items[i].meta.ID <= afterID {
 			break
 		}
-		out = append(out, s.items[i].materialize())
+		out = append(out, s.materialize(&s.items[i]))
 	}
 	return out
 }
@@ -377,6 +778,17 @@ func (s *captureStore) snapshotPage(reqEpoch, afterID int64, maxBytes int) Captu
 
 	if reqEpoch != 0 && reqEpoch != s.epoch {
 		afterID = 0
+	}
+
+	// Entries at or below the delivered cursor are already synced to the app;
+	// flag them so RAM pressure spills them to disk ahead of unsynced traffic.
+	if reqEpoch == s.epoch && afterID > 0 {
+		for i := range s.items {
+			if s.items[i].meta.ID > afterID {
+				break
+			}
+			s.items[i].synced = true
+		}
 	}
 
 	resp := CapturePageResponse{
@@ -411,7 +823,7 @@ func (s *captureStore) snapshotPage(reqEpoch, afterID int64, maxBytes int) Captu
 		if len(resp.Items) > 0 && used+est > maxBytes {
 			break
 		}
-		resp.Items = append(resp.Items, s.items[idx].materialize())
+		resp.Items = append(resp.Items, s.materialize(&s.items[idx]))
 		used += est
 		lastID = s.items[idx].meta.ID
 		idx++
@@ -424,22 +836,26 @@ func (s *captureStore) snapshotPage(reqEpoch, afterID int64, maxBytes int) Captu
 
 func (s *captureStore) clear() {
 	s.mu.Lock()
-	s.items = nil
-	s.next = 0
-	s.dropped = 0
-	s.totalBytes = 0
-	s.epoch = nextEpoch(s.epoch)
+	s.resetStateLocked()
 	s.mu.Unlock()
 }
 
 func (s *captureStore) resetEpoch() {
 	s.mu.Lock()
+	s.resetStateLocked()
+	s.mu.Unlock()
+}
+
+func (s *captureStore) resetStateLocked() {
 	s.items = nil
 	s.next = 0
 	s.dropped = 0
 	s.totalBytes = 0
 	s.epoch = nextEpoch(s.epoch)
-	s.mu.Unlock()
+	// Discard the current spool file and start a fresh one so stale on-disk
+	// bodies never leak into the new epoch nor occupy phone temp space.
+	s.closeSpoolLocked()
+	s.openSpoolLocked()
 }
 
 var captures = newCaptureStore(storeMaxItems, storeMaxMemoryBytes)
@@ -648,8 +1064,20 @@ func isTextLikeMIME(mime string) bool {
 		strings.Contains(mime, "yaml")
 }
 
+func isStaticAssetMIME(mime string) bool {
+	if mime == "" {
+		return false
+	}
+	return mime == "text/css" ||
+		strings.Contains(mime, "javascript") ||
+		strings.Contains(mime, "ecmascript")
+}
+
 func captureLimitForHeaders(h http.Header) int {
 	mime := mimeTypeFromHeaders(h)
+	if isStaticAssetMIME(mime) {
+		return maxStaticCaptureBytes
+	}
 	if isTextLikeMIME(mime) {
 		return maxTextCaptureBytes
 	}
@@ -677,6 +1105,14 @@ func parseContentEncodings(h http.Header) []string {
 }
 
 func buildCapturedBody(raw []byte, totalWire int64, wireTruncated bool, headers http.Header) capturedBody {
+	res := buildCapturedBodyRaw(raw, totalWire, wireTruncated, headers)
+	mime := mimeTypeFromHeaders(headers)
+	res.mime = mime
+	res.isStatic = isStaticAssetMIME(mime)
+	return res
+}
+
+func buildCapturedBodyRaw(raw []byte, totalWire int64, wireTruncated bool, headers http.Header) capturedBody {
 	mime := mimeTypeFromHeaders(headers)
 	media := isMediaMIME(mime)
 
