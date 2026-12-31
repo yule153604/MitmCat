@@ -704,6 +704,52 @@ func TestSpoolCompactionAndConcurrentAccess(t *testing.T) {
 	}
 }
 
+func TestFullSpoolReclaimsAncientMediaBeforeEvictingFreshAPI(t *testing.T) {
+	dir := t.TempDir()
+	// 64 KiB hot RAM, 192 KiB spool cap.
+	store := newCaptureStore(200, 64*1024)
+	store.maxSpoolBytes = 192 * 1024
+	store.setSpoolDir(dir)
+	defer store.closeSpool()
+
+	// Fill spool completely with ancient media/images (5 * 48 KiB = 240 KiB > 64 KiB RAM, fills spool to ~192 KiB).
+	for i := 0; i < 5; i++ {
+		addRespBody(store, "GET", "/img.png", bytes.Repeat([]byte{0x89, 0x50}, 24*1024), false, true, false, "image/png")
+	}
+
+	// Now add 3 fresh 32 KiB POST API responses (exceeds 64 KiB RAM -> must spill into spool by reclaiming ancient spooled images!).
+	apiPayloads := []string{
+		`{"login":"ok","seq":1,"pad":"` + strings.Repeat("a", 30*1024) + `"}`,
+		`{"login":"ok","seq":2,"pad":"` + strings.Repeat("b", 30*1024) + `"}`,
+		`{"login":"ok","seq":3,"pad":"` + strings.Repeat("c", 30*1024) + `"}`,
+	}
+	for _, body := range apiPayloads {
+		addRespBody(store, "POST", "/mobileService/onLine.htm", []byte(body), true, false, false, "application/json")
+	}
+
+	page := store.snapshotPage(0, 0, maxPageMaxBytes)
+	apiIdx := 0
+	evictedMedia := 0
+	for _, item := range page.Items {
+		if item.Path == "/img.png" && item.RespBodyState == bodyStateEvicted {
+			evictedMedia++
+		}
+		if item.Path == "/mobileService/onLine.htm" {
+			if item.RespBodyState != bodyStateComplete || item.RespPreview != apiPayloads[apiIdx] {
+				t.Fatalf("fresh POST API #%d must survive when ancient spooled media exists; got state=%q len=%d",
+					apiIdx+1, item.RespBodyState, len(item.RespPreview))
+			}
+			apiIdx++
+		}
+	}
+	if apiIdx != len(apiPayloads) {
+		t.Fatalf("expected %d API captures, got %d", len(apiPayloads), apiIdx)
+	}
+	if evictedMedia == 0 {
+		t.Fatal("expected ancient spooled media to be reclaimed to make room for fresh API bodies")
+	}
+}
+
 func TestFormatDisplayHostAndInFlightBudgetRace(t *testing.T) {
 	cases := [][3]string{
 		{"example.com:443", "https", "example.com"},

@@ -462,8 +462,9 @@ func (s *captureStore) spillToSpoolLocked() {
 }
 
 // spillBodyLocked appends one in-memory body to the spool file and frees its
-// RAM. Returns false (without panicking) when the spool budget is reached or
-// the write fails, signalling the caller to fall back to eviction.
+// RAM. When the spool is near maxSpoolBytes, it first reclaims space from
+// lowest-priority spooled bodies (media -> static JS/CSS -> large -> small)
+// so fresh in-RAM API bodies are never evicted while ancient media stays on disk.
 func (s *captureStore) spillBodyLocked(idx int, isReq bool) bool {
 	e := &s.items[idx]
 	var data []byte
@@ -477,7 +478,10 @@ func (s *captureStore) spillBodyLocked(idx int, isReq bool) bool {
 		return true
 	}
 	if s.maxSpoolBytes > 0 && s.spoolBytes+length > s.maxSpoolBytes {
-		return false
+		s.evictSpoolForSpaceLocked(length, idx)
+		if s.spoolBytes+length > s.maxSpoolBytes {
+			return false
+		}
 	}
 	off, err := s.appendSpoolLocked(data)
 	if err != nil {
@@ -496,6 +500,52 @@ func (s *captureStore) spillBodyLocked(idx int, isReq bool) bool {
 	s.totalBytes -= freed
 	s.spoolBytes += length
 	return true
+}
+
+// evictSpoolForSpaceLocked frees at least `needed` logical bytes from on-disk
+// spooled bodies in strict 4-tier priority order, never touching `protectedIdx`
+// or the newest entry.
+func (s *captureStore) evictSpoolForSpaceLocked(needed int, protectedIdx int) {
+	if s.maxSpoolBytes <= 0 || needed <= 0 || needed > s.maxSpoolBytes {
+		return
+	}
+	lastIdx := len(s.items) - 1
+	tiers := []func(e *storedCapture) bool{
+		func(e *storedCapture) bool { return e.respIsMedia || !e.respIsText },       // 1: media / binary
+		func(e *storedCapture) bool { return e.respIsStatic },                       // 2: static JS / CSS
+		func(e *storedCapture) bool { return e.respBodyLen() > largeBodyThreshold }, // 3: large bodies
+		func(e *storedCapture) bool { return true },                                 // 4: remaining small bodies
+	}
+	for _, match := range tiers {
+		for _, syncedOnly := range []bool{true, false} {
+			for i := 0; i < len(s.items) && s.spoolBytes+needed > s.maxSpoolBytes; i++ {
+				if i == lastIdx || i == protectedIdx {
+					continue
+				}
+				e := &s.items[i]
+				if syncedOnly && !e.synced {
+					continue
+				}
+				if e.respLoc != nil && match(e) {
+					s.evictRespBodyLocked(i)
+				}
+			}
+		}
+	}
+	for _, syncedOnly := range []bool{true, false} {
+		for i := 0; i < len(s.items) && s.spoolBytes+needed > s.maxSpoolBytes; i++ {
+			if i == lastIdx || i == protectedIdx {
+				continue
+			}
+			e := &s.items[i]
+			if syncedOnly && !e.synced {
+				continue
+			}
+			if e.reqLoc != nil {
+				s.evictReqBodyLocked(i)
+			}
+		}
+	}
 }
 
 // evictWithPriorityLocked permanently drops bodies in a strict 4-tier order,
@@ -667,6 +717,11 @@ func (s *captureStore) compactSpoolLocked() {
 	if err != nil {
 		return
 	}
+	type relocation struct {
+		loc    *bodyLoc
+		newOff int64
+	}
+	var relocs []relocation
 	var off int64
 	ok := true
 	for i := range s.items {
@@ -690,7 +745,7 @@ func (s *captureStore) compactSpoolLocked() {
 				ok = false
 				break
 			}
-			loc.offset = off
+			relocs = append(relocs, relocation{loc: loc, newOff: off})
 			off += int64(n)
 		}
 		if !ok {
@@ -701,6 +756,9 @@ func (s *captureStore) compactSpoolLocked() {
 		_ = newF.Close()
 		_ = os.Remove(newF.Name())
 		return
+	}
+	for _, r := range relocs {
+		r.loc.offset = r.newOff
 	}
 	oldName := s.spoolPath
 	_ = s.spoolFile.Close()
