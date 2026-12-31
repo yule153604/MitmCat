@@ -489,6 +489,9 @@ func stopMitm() {
 		tr.CloseIdleConnections()
 	}
 	<-inst.done
+	// Release the on-disk spill file so it never lingers in the phone's temp
+	// directory after capturing stops.
+	captures.closeSpool()
 }
 
 func (p *proxy) serve(ln net.Listener) {

@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -461,6 +463,290 @@ func TestStoreBudgetEvictionPaginationAndEpoch(t *testing.T) {
 	}
 	if len(p.Items) != 1 || p.Items[0].Path != "/after-reset" {
 		t.Fatalf("expected stale cursor reset on epoch change, got %+v", p.Items)
+	}
+}
+
+// addRespBody is a test helper that stores one capture whose response body is
+// the given bytes, classified per the supplied method/text/media/static flags.
+func addRespBody(store *captureStore, method, path string, body []byte, isText, isMedia, isStatic bool, mime string) {
+	enc := bodyEncodingBase64
+	if isText {
+		enc = bodyEncodingText
+	}
+	store.addWithBodies(
+		Capture{Method: method, Scheme: "https", Host: "api.example.com", Path: path, Status: 200, RespSize: int64(len(body))},
+		capturedBody{state: bodyStateEmpty},
+		capturedBody{data: append([]byte(nil), body...), isText: isText, encoding: enc, state: bodyStateComplete, isMedia: isMedia, isStatic: isStatic, mime: mime},
+	)
+}
+
+func collectAllPages(store *captureStore) []Capture {
+	var collected []Capture
+	var afterID int64
+	var epoch int64
+	for pages := 0; pages < 10000; pages++ {
+		p := store.snapshotPage(epoch, afterID, maxPageMaxBytes)
+		epoch = p.Epoch
+		collected = append(collected, p.Items...)
+		afterID = p.NextAfter
+		if !p.HasMore {
+			break
+		}
+	}
+	return collected
+}
+
+func TestDiskSpoolSpilloverReadbackAndCleanup(t *testing.T) {
+	store := newCaptureStore(storeMaxItems, storeMaxMemoryBytes) // 4 MiB RAM, 96 MiB spool
+	dir := t.TempDir()
+	store.setSpoolDir(dir)
+
+	const count = 40
+	const bodyLen = 300 * 1024 // 40 * 300 KiB = ~11.7 MiB, far over the 4 MiB RAM budget
+	originals := make([][]byte, count)
+	for i := 0; i < count; i++ {
+		body := bytes.Repeat([]byte{byte('A' + i)}, bodyLen)
+		originals[i] = body
+		// Binary body so it round-trips as base64 without text coercion.
+		addRespBody(store, "GET", "/blob", body, false, false, false, "application/octet-stream")
+	}
+
+	store.mu.Lock()
+	ramBytes := store.totalBytes
+	spoolBytes := store.spoolBytes
+	spoolPath := store.spoolPath
+	store.mu.Unlock()
+
+	if ramBytes > storeMaxMemoryBytes {
+		t.Fatalf("RAM budget exceeded: totalBytes=%d > %d", ramBytes, storeMaxMemoryBytes)
+	}
+	if spoolBytes == 0 || spoolPath == "" {
+		t.Fatalf("expected bodies spilled to a spool file, spoolBytes=%d path=%q", spoolBytes, spoolPath)
+	}
+	if _, err := os.Stat(spoolPath); err != nil {
+		t.Fatalf("spool file should exist: %v", err)
+	}
+
+	collected := collectAllPages(store)
+	if len(collected) != count {
+		t.Fatalf("expected %d captures, got %d", count, len(collected))
+	}
+	byID := make(map[int64]Capture, len(collected))
+	for _, c := range collected {
+		if c.RespBodyState == bodyStateEvicted {
+			t.Fatalf("no body should be evicted when spool has capacity, id=%d", c.ID)
+		}
+		byID[c.ID] = c
+	}
+	// Full lossless readback from the spool file.
+	for i := 0; i < count; i++ {
+		c, ok := byID[int64(i+1)]
+		if !ok {
+			t.Fatalf("missing capture id %d", i+1)
+		}
+		got, err := base64.StdEncoding.DecodeString(c.RespBodyBase64)
+		if err != nil || !bytes.Equal(got, originals[i]) {
+			t.Fatalf("spooled body %d did not round-trip (err=%v, lenGot=%d)", i+1, err, len(got))
+		}
+	}
+
+	// clear() must delete the old spool file and open a fresh empty one.
+	store.clear()
+	if _, err := os.Stat(spoolPath); !os.IsNotExist(err) {
+		t.Fatalf("old spool file should be removed after clear(), stat err=%v", err)
+	}
+
+	// closeSpool() removes the active file, leaving nothing behind.
+	store.closeSpool()
+	store.mu.Lock()
+	cur := store.spoolPath
+	file := store.spoolFile
+	store.mu.Unlock()
+	if cur != "" || file != nil {
+		t.Fatalf("expected spool closed, path=%q file=%v", cur, file)
+	}
+	matches, _ := filepath.Glob(filepath.Join(dir, "mitmcat-spool-*.bin"))
+	if len(matches) != 0 {
+		t.Fatalf("expected no spool files left, found %d: %v", len(matches), matches)
+	}
+}
+
+func TestEvictionPriorityProtectsSmallAPIBody(t *testing.T) {
+	// The precious record: the earliest 3 KiB POST login response.
+	const loginBody = "login-ok-"
+	runScenario := func(t *testing.T, spoolDir string, maxSpool int) {
+		store := newCaptureStore(storeMaxItems, storeMaxMemoryBytes)
+		if spoolDir != "" {
+			store.maxSpoolBytes = maxSpool
+			store.setSpoolDir(spoolDir)
+			// Release the spool file so t.TempDir() can clean up on Windows.
+			defer store.closeSpool()
+		}
+
+		small := bytes.Repeat([]byte(loginBody), (3*1024)/len(loginBody))
+		addRespBody(store, "POST", "/mobileService/onLine.htm", small, true, false, false, "text/html")
+
+		// Bulky media that must go first.
+		for i := 0; i < 40; i++ {
+			addRespBody(store, "GET", "/img.png", bytes.Repeat([]byte{0xAB}, 64*1024), false, true, false, "image/png")
+		}
+		// Static JS/CSS next.
+		for i := 0; i < 24; i++ {
+			addRespBody(store, "GET", "/app.js", bytes.Repeat([]byte("j"), 200*1024), true, false, true, "application/javascript")
+		}
+		// Large business POST responses (> 32 KiB, never static) in the large tier.
+		for i := 0; i < 10; i++ {
+			addRespBody(store, "POST", "/api/report", bytes.Repeat([]byte("B"), 100*1024), true, false, false, "application/json")
+		}
+
+		store.mu.Lock()
+		ram := store.totalBytes
+		store.mu.Unlock()
+		if store.spoolFile == nil && ram > storeMaxMemoryBytes {
+			t.Fatalf("RAM budget not enforced without spool: %d", ram)
+		}
+
+		collected := collectAllPages(store)
+		var login *Capture
+		mediaEvicted, mediaTotal := 0, 0
+		staticEvicted, staticTotal := 0, 0
+		for i := range collected {
+			c := collected[i]
+			switch c.Path {
+			case "/mobileService/onLine.htm":
+				login = &collected[i]
+			case "/img.png":
+				mediaTotal++
+				if c.RespBodyState == bodyStateEvicted {
+					mediaEvicted++
+				}
+			case "/app.js":
+				staticTotal++
+				if c.RespBodyState == bodyStateEvicted {
+					staticEvicted++
+				}
+			}
+		}
+		if login == nil {
+			t.Fatal("login capture missing")
+		}
+		if login.RespBodyState == bodyStateEvicted {
+			t.Fatalf("the earliest 3 KiB POST login body must never be evicted (spool=%v)", spoolDir != "")
+		}
+		if login.RespPreview != string(small) {
+			t.Fatalf("login body corrupted: got %d bytes", len(login.RespPreview))
+		}
+		// Media and static assets should bear the brunt of reclamation.
+		if mediaEvicted == 0 {
+			t.Fatalf("expected media bodies to be evicted first (evicted=%d/%d)", mediaEvicted, mediaTotal)
+		}
+		if mediaEvicted < staticEvicted && staticEvicted > 0 {
+			// Media must be fully drained before static is touched.
+			if mediaEvicted != mediaTotal {
+				t.Fatalf("static evicted (%d) before media drained (%d/%d)", staticEvicted, mediaEvicted, mediaTotal)
+			}
+		}
+	}
+
+	t.Run("NoSpool", func(t *testing.T) { runScenario(t, "", 0) })
+	t.Run("SmallSpool", func(t *testing.T) { runScenario(t, t.TempDir(), 1<<20) })
+}
+
+func TestSpoolCompactionAndConcurrentAccess(t *testing.T) {
+	store := newCaptureStore(storeMaxItems, 1<<20) // 1 MiB RAM forces aggressive spilling
+	store.maxSpoolBytes = 512 * 1024               // small spool budget
+	store.spoolCompactSlack = 256 * 1024           // small slack so compaction can trigger
+	dir := t.TempDir()
+	store.setSpoolDir(dir)
+
+	var wg sync.WaitGroup
+	// Writers.
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 120; i++ {
+				addRespBody(store, "GET", "/p", bytes.Repeat([]byte("z"), 24*1024), true, false, false, "text/plain")
+			}
+		}()
+	}
+	// Readers paging through, forcing on-demand spool reads.
+	for r := 0; r < 3; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var after int64
+			for i := 0; i < 200; i++ {
+				p := store.snapshotPage(0, after, defaultPageMaxBytes)
+				if len(p.Items) > 0 {
+					after = p.NextAfter
+				} else {
+					after = 0
+				}
+			}
+		}()
+	}
+	// Periodic clear/compaction churn.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			store.clear()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	wg.Wait()
+
+	store.closeSpool()
+	matches, _ := filepath.Glob(filepath.Join(dir, "mitmcat-spool-*.bin"))
+	if len(matches) != 0 {
+		t.Fatalf("expected no spool files left after close, found %d: %v", len(matches), matches)
+	}
+}
+
+func TestFullSpoolReclaimsAncientMediaBeforeEvictingFreshAPI(t *testing.T) {
+	dir := t.TempDir()
+	// 64 KiB hot RAM, 192 KiB spool cap.
+	store := newCaptureStore(200, 64*1024)
+	store.maxSpoolBytes = 192 * 1024
+	store.setSpoolDir(dir)
+	defer store.closeSpool()
+
+	// Fill spool completely with ancient media/images (5 * 48 KiB = 240 KiB > 64 KiB RAM, fills spool to ~192 KiB).
+	for i := 0; i < 5; i++ {
+		addRespBody(store, "GET", "/img.png", bytes.Repeat([]byte{0x89, 0x50}, 24*1024), false, true, false, "image/png")
+	}
+
+	// Now add 3 fresh 32 KiB POST API responses (exceeds 64 KiB RAM -> must spill into spool by reclaiming ancient spooled images!).
+	apiPayloads := []string{
+		`{"login":"ok","seq":1,"pad":"` + strings.Repeat("a", 30*1024) + `"}`,
+		`{"login":"ok","seq":2,"pad":"` + strings.Repeat("b", 30*1024) + `"}`,
+		`{"login":"ok","seq":3,"pad":"` + strings.Repeat("c", 30*1024) + `"}`,
+	}
+	for _, body := range apiPayloads {
+		addRespBody(store, "POST", "/mobileService/onLine.htm", []byte(body), true, false, false, "application/json")
+	}
+
+	page := store.snapshotPage(0, 0, maxPageMaxBytes)
+	apiIdx := 0
+	evictedMedia := 0
+	for _, item := range page.Items {
+		if item.Path == "/img.png" && item.RespBodyState == bodyStateEvicted {
+			evictedMedia++
+		}
+		if item.Path == "/mobileService/onLine.htm" {
+			if item.RespBodyState != bodyStateComplete || item.RespPreview != apiPayloads[apiIdx] {
+				t.Fatalf("fresh POST API #%d must survive when ancient spooled media exists; got state=%q len=%d",
+					apiIdx+1, item.RespBodyState, len(item.RespPreview))
+			}
+			apiIdx++
+		}
+	}
+	if apiIdx != len(apiPayloads) {
+		t.Fatalf("expected %d API captures, got %d", len(apiPayloads), apiIdx)
+	}
+	if evictedMedia == 0 {
+		t.Fatal("expected ancient spooled media to be reclaimed to make room for fresh API bodies")
 	}
 }
 
