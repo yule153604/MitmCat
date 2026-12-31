@@ -6,7 +6,7 @@ A minimal iOS / iPadOS Network Extension app with an embedded Go HTTP/HTTPS MITM
 
 **No CA certificate installation required** — intercepts and decrypts HTTPS traffic directly on supported iOS versions without installing or trusting any custom root CA certificate.
 
-> Current version (`v1.2.0`) builds on [missuo/MitmCat](https://github.com/missuo/MitmCat) and [PR #3](https://github.com/missuo/MitmCat/pull/3) (Simplified Chinese UI + iPad adaptation), adding **resource-type filtering**, **full-session HAR 1.2 export**, **automatic response decompression**, and **per-session disk persistence**.
+> Current version (`v1.2.1`) builds on [missuo/MitmCat](https://github.com/missuo/MitmCat) and [PR #3](https://github.com/missuo/MitmCat/pull/3) (Simplified Chinese UI + iPad adaptation), adding **resource-type filtering**, **full-session HAR 1.2 export**, **automatic response decompression**, **bounded extension disk spooling**, and **per-session disk persistence**.
 
 ## Highlights
 
@@ -19,12 +19,12 @@ A minimal iOS / iPadOS Network Extension app with an embedded Go HTTP/HTTPS MITM
   - Dedicated **HAR Export Sheet** with live included/excluded counts, estimated size, truncation/eviction/drop indicators, scope switching (Current Filter vs Entire Session), quick presets, per-category toggles with live counts, host/keyword exclusion, and **optional sensitive-data redaction** (masks `Authorization`, `Cookie`, `Set-Cookie`, URL/form secrets, and omits `multipart/form-data` bodies when enabled).
   - Streams entries directly to a temporary `.har` file (`FileHandle` + per-entry `autoreleasepool`) and cleans up temporary files once sharing completes.
 - **Enhanced capture pipeline within PacketTunnel memory limits**:
-  - Zero third-party Go dependencies; content-aware body capture limits (`512 KiB` text/API, `128 KiB` Protobuf/gRPC, `64 KiB` images/media/binary) guarded by an `8 MiB` store budget + `4 MiB` global in-flight buffer budget (evicting oldest media bodies first while preserving metadata/headers to avoid iOS Jetsam kills).
+  - Zero third-party Go dependencies; content-aware body capture limits (`512 KiB` text/API, `256 KiB` static JS/CSS, `128 KiB` Protobuf/gRPC, `64 KiB` images/media/binary). Hot RAM inside the extension is tightened to `4 MiB` (`2,000` entries) + `4 MiB` global in-flight budget, automatically spilling excess bodies to a bounded **`96 MiB`** temp spool file inside the extension sandbox (no App Group required, cleaned up on stop/clear) and applying a strict 4-tier eviction order (`media/binary → static JS/CSS → >32 KiB bodies → small API bodies`) so background sessions preserve small API/login payloads without risking Jetsam kills.
   - Automatic decompression for `gzip` and `deflate` (zlib + raw flate with a `1 MiB` bomb cap) in Go, plus native `Compression` framework Brotli (`br`) streaming decompression and IANA charset decoding (e.g., `GBK`/`GB18030`) in the iOS app.
   - Captures HTTP version, status text, non-default ports & IPv6 hosts, exact request start timestamps, and TTFB (`waitMs`) for accurate HAR waterfall timings.
 - **Scalable per-session persistence & UI**:
   - Paginated `epoch`-aware sync protocol (`768 KiB` pages, zero-copy C bridge, IPC with loopback fallback).
-  - Up to **5,000 requests** / **64 MiB** body budget per session, persisted per-session (`sessions/<uuid>.json` + `sessions_index.json`) with automatic migration from legacy `sessions.json`.
+  - Up to **5,000 requests** / **96 MiB** body budget per session (with matching 4-tier eviction priority), persisted per-session (`sessions/<uuid>.json` + `sessions_index.json`) with automatic migration from legacy `sessions.json`.
   - Simplified Chinese UI with iPad landscape `760pt` centered layout; inspector caps live preview/syntax highlighting at `64 KiB` to keep UI smooth while preserving full captured bodies for copy and HAR export.
 
 ## Screenshots

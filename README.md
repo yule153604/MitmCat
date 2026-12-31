@@ -6,7 +6,7 @@
 
 **无需安装根证书** — 在受支持的 iOS 版本上可直接拦截并解密 HTTPS 流量，无需安装或手动信任任何自定义 CA 根证书。
 
-> 当前版本（`v1.2.0`）基于上游 [missuo/MitmCat](https://github.com/missuo/MitmCat) 与 [PR #3](https://github.com/missuo/MitmCat/pull/3)（简体中文界面 + iPad 适配），新增**资源类型过滤**、**完整会话 HAR 1.2 导出**、**压缩正文自动解压**与**分会话大容量持久化**。
+> 当前版本（`v1.2.1`）基于上游 [missuo/MitmCat](https://github.com/missuo/MitmCat) 与 [PR #3](https://github.com/missuo/MitmCat/pull/3)（简体中文界面 + iPad 适配），新增**资源类型过滤**、**完整会话 HAR 1.2 导出**、**压缩正文自动解压**、**扩展临时磁盘溢出暂存**与**分会话大容量持久化**。
 
 ## 核心特性
 
@@ -19,12 +19,12 @@
   - 内置 **导出 HAR 配置面板**：实时显示将导出的条数、已过滤条数、预估文件体积，以及截断/回收/丢包数量提示；提供「仅接口 / 去图片媒体 / 全部 HTTP / 重置」快捷预设、逐类资源开关（附实时命中数）、域名/关键词排除，以及**可选敏感信息脱敏**（遮盖 `Authorization`、`Cookie`、`Set-Cookie`、URL 与表单中的敏感参数，脱敏时自动省略 `multipart/form-data` 正文）。
   - 采用流式写盘（`FileHandle` + 逐条 `autoreleasepool`），大批量导出内存占用低；分享面板关闭后自动清理临时 `.har` 文件。
 - **采集层增强与内存安全**：
-  - Go 代理保持零第三方依赖，按内容类型分档正文采集上限（文本/接口 `512 KiB`、Protobuf/gRPC `128 KiB`、图片/媒体/二进制 `64 KiB`），配合 `8 MiB` 缓冲 + `4 MiB` 在途并发总内存预算，超预算时优先回收最旧媒体正文并保留完整请求/响应头与元数据，守住 iOS PacketTunnel 的 Jetsam 内存红线。
+  - Go 代理保持零第三方依赖，按内容类型分档正文采集上限（文本/接口 `512 KiB`、静态 `JS/CSS` `256 KiB`、Protobuf/gRPC `128 KiB`、图片/媒体/二进制 `64 KiB`）；扩展热内存压紧至 `4 MiB`（`2,000` 条）+ `4 MiB` 在途并发预算，超热内存时自动将正文溢出写入扩展自身 `tmp` 临时磁盘文件（上限 **`96 MiB`**，无需 App Group，停止或清空时自动清理），并在必要淘汰时严格按 `媒体/二进制 → JS/CSS 静态资源 → 大正文 (>32 KiB) → 小接口正文` 4 级优先级回收，既守住 iOS PacketTunnel 的 Jetsam 内存红线，又保护后台长时间抓包时的小体积业务/登录接口正文。
   - 自动解压响应正文：Go 侧内置 `gzip` / `deflate`（兼容 zlib 与 raw flate，含 `1 MiB` 防压缩炸弹上限），iOS App 侧通过系统原生 `Compression` 框架流式解码 Brotli (`br`)，并支持按 `Content-Type` 字符集（如 `GBK` / `GB18030`）还原中文文本。
   - 完整记录 `HTTP` 版本、状态文本、非默认端口与 IPv6 主机、请求开始时间及 `waitMs`（TTFB）耗时，便于在 DevTools 瀑布图中还原真实时序。
 - **大容量分会话存储与交互体验**：
   - Extension 与 App 之间采用带 `epoch` 游标与零拷贝 C 桥接的分页增量拉取协议（单页 `768 KiB`，支持 IPC 与 Loopback 自动回退）。
-  - App 侧单会话最多保留 **5,000 条**请求 / **64 MiB** 正文预算，改为按会话独立文件异步防抖持久化（`sessions/<uuid>.json` + `sessions_index.json`，自动无损迁移旧版 `sessions.json`）。
+  - App 侧单会话最多保留 **5,000 条**请求 / **96 MiB** 正文预算（同构 4 级回收优先级），改为按会话独立文件异步防抖持久化（`sessions/<uuid>.json` + `sessions_index.json`，自动无损迁移旧版 `sessions.json`）。
   - 全简体中文界面，适配 iPhone 与 iPad 横竖屏（内容列最宽 `760pt` 居中）；请求详情页限制 `64 KiB` 预览与 JSON 语法高亮防止大正文卡顿，复制正文或导出 HAR 时仍保留完整已捕获内容。
 
 ## 界面预览
